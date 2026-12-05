@@ -149,7 +149,7 @@ export function TelemetryStatusBar({
 
         {/* GitHub v1.0.0 Release Link */}
         <a
-          href="https://github.com/ombhalodiya21/QuantLoom/releases"
+          href="https://github.com/ombhalodiya21/quantloom/releases"
           target="_blank"
           rel="noreferrer"
           title="QuantLoom v1.0.0 on GitHub"

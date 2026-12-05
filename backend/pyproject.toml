@@ -6,9 +6,9 @@ authors = [{ name = "Om Bhalodiya" }]
 requires-python = ">=3.11"
 
 [project.urls]
-Homepage = "https://github.com/ombhalodiya21/QuantLoom"
-Repository = "https://github.com/ombhalodiya21/QuantLoom.git"
-Issues = "https://github.com/ombhalodiya21/QuantLoom/issues"
+Homepage = "https://github.com/ombhalodiya21/quantloom"
+Repository = "https://github.com/ombhalodiya21/quantloom.git"
+Issues = "https://github.com/ombhalodiya21/quantloom/issues"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
