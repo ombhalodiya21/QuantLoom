@@ -1,5 +1,5 @@
 # Multi-architecture (linux/amd64, linux/arm64) hardened Python 3.11-slim backend image
-FROM python:3.11.11-slim AS builder
+FROM python:3.15.2-slim AS builder
 WORKDIR /build
 
 RUN python -m venv /opt/venv
@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip && \
     pip install -r requirements.txt
 
-FROM python:3.11.11-slim AS runner
+FROM python:3.15.2-slim AS runner
 WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
