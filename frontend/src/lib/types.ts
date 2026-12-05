@@ -1,0 +1,419 @@
+export type EnvironmentMode = 'backtest' | 'paper' | 'live'
+export type MarketTimeframe = '1m' | '5m' | '15m' | '1h' | '1d'
+export type MarketProviderName = 'auto' | 'binance' | 'alpaca' | 'finnhub' | 'kotak_neo'
+
+export interface HealthResponse {
+  status: string
+  engine: string
+}
+
+interface ScreenerInstrument {
+  symbol: string
+  name: string
+  asset_class: string
+  last_price: number
+  change_pct: number
+  volume: string
+  signal: string
+}
+
+export interface OHLCVBar {
+  timestamp: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+}
+
+export interface LiveTick {
+  symbol: string
+  price: number
+  bid: number | null
+  ask: number | null
+  change_pct: number
+  timestamp: number
+  source: string
+}
+
+export interface ProviderStatus {
+  provider: string
+  label: string
+  configured: boolean
+  badge: string | null
+}
+
+export interface MarketCandlesResponse {
+  symbol: string
+  timeframe: MarketTimeframe
+  provider: string
+  provider_status: ProviderStatus
+  fallback: boolean
+  bars: OHLCVBar[]
+}
+
+export interface ExecutionMarker {
+  time: number
+  side: 'buy' | 'sell'
+  text?: string
+}
+
+interface OrderBookLevel {
+  price: number
+  size: number
+  total: number
+}
+
+export interface OrderBookSnapshot {
+  symbol: string
+  spread: number
+  bids: OrderBookLevel[]
+  asks: OrderBookLevel[]
+}
+
+export interface PositionItem {
+  symbol: string
+  side: string
+  quantity: number
+  avg_entry: number
+  mark_price: number
+  unrealized_pnl: number
+  environment: EnvironmentMode
+}
+
+export interface ExecutionLogEntry {
+  id: string
+  timestamp: string
+  level: string
+  environment: EnvironmentMode
+  message: string
+}
+
+export interface WorkspaceSnapshot {
+  environment: EnvironmentMode
+  kill_switch_engaged: boolean
+  screener: ScreenerInstrument[]
+  order_book: OrderBookSnapshot
+  positions: PositionItem[]
+  logs: ExecutionLogEntry[]
+}
+
+export interface KillSwitchResponse {
+  halted: boolean
+  environment: EnvironmentMode
+  cancelled_orders: number
+  timestamp: string
+  message: string
+}
+
+export type CommissionModel =
+  | 'binance_spot'
+  | 'kotak_neo_equity'
+  | 'kotak_neo_fno'
+  | 'custom'
+
+export interface CurvePoint {
+  timestamp: number
+  value: number
+}
+
+interface BacktestFillRecord {
+  order_id: number
+  timestamp: number
+  symbol: string
+  side: 'BUY' | 'SELL'
+  qty: number
+  price: number
+  commission: number
+  slippage_cost: number
+  order_type: 'MARKET' | 'LIMIT'
+}
+
+interface BacktestTradeRecord {
+  trade_id: number
+  symbol: string
+  side: string
+  qty: number
+  entry_time: number
+  entry_price: number
+  exit_time: number
+  exit_price: number
+  gross_pnl: number
+  commission: number
+  slippage_cost: number
+  net_pnl: number
+  return_pct: number
+}
+
+interface BacktestMetrics {
+  initial_capital: number
+  final_equity: number
+  net_profit: number
+  total_return_pct: number
+  cagr_pct: number
+  sharpe_ratio: number
+  sortino_ratio: number
+  max_drawdown_pct: number
+  win_rate_pct: number
+  profit_factor: number
+  total_trades: number
+  total_fills: number
+  total_commission: number
+}
+
+export interface BacktestRunRequest {
+  symbol: string
+  timeframe: MarketTimeframe
+  provider: MarketProviderName
+  start_date?: string | null
+  end_date?: string | null
+  initial_capital: number
+  slippage_bps: number
+  commission_model: CommissionModel
+  commission_pct: number
+  limit?: number
+  code: string
+}
+
+export interface BacktestRunResponse {
+  symbol: string
+  timeframe: MarketTimeframe
+  provider: string
+  fallback: boolean
+  commission_model: CommissionModel
+  slippage_bps: number
+  metrics: BacktestMetrics
+  equity_curve: CurvePoint[]
+  drawdown_series: CurvePoint[]
+  trades: BacktestTradeRecord[]
+  fills: BacktestFillRecord[]
+  logs: string[]
+  bars: OHLCVBar[]
+}
+
+export type PaperBrokerMode = 'quantloom_local' | 'binance_testnet' | 'alpaca_paper'
+export type PaperOrderType = 'MARKET' | 'LIMIT' | 'STOP_LOSS' | 'BRACKET'
+export type PaperCurrency = 'USD' | 'INR'
+
+interface PaperBrokerStatus {
+  mode: PaperBrokerMode | string
+  label: string
+  configured: boolean
+  endpoint: string
+}
+
+export interface PaperPosition {
+  symbol: string
+  side: 'LONG' | 'SHORT' | string
+  qty: number
+  avg_entry_price: number
+  mark_price: number
+  unrealized_pnl: number
+  realized_pnl: number
+}
+
+export interface PaperOrder {
+  id: string
+  portfolio_id: string
+  broker_mode: string
+  external_order_id?: string | null
+  symbol: string
+  side: 'BUY' | 'SELL' | string
+  order_type: PaperOrderType | string
+  qty: number
+  filled_qty: number
+  limit_price?: number | null
+  stop_price?: number | null
+  take_profit_price?: number | null
+  stop_loss_price?: number | null
+  bracket_group_id?: string | null
+  status: string
+  avg_fill_price?: number | null
+  reason?: string | null
+  created_at: string
+}
+
+interface PaperFill {
+  id: string
+  order_id: string
+  symbol: string
+  side: 'BUY' | 'SELL' | string
+  order_type: string
+  qty: number
+  fill_price: number
+  commission: number
+  slippage_cost: number
+  realized_pnl: number
+  broker_mode: string
+  executed_at: string
+}
+
+export interface PaperAccountSnapshot {
+  portfolio_id: string
+  name: string
+  broker_mode: PaperBrokerMode
+  currency: PaperCurrency
+  initial_cash: number
+  cash_balance: number
+  equity: number
+  unrealized_pnl: number
+  realized_pnl: number
+  slippage_bps: number
+  positions: PaperPosition[]
+  open_orders: PaperOrder[]
+  fills: PaperFill[]
+  broker_statuses: PaperBrokerStatus[]
+}
+
+export interface PaperOrderCreateRequest {
+  symbol: string
+  side: 'BUY' | 'SELL'
+  order_type: PaperOrderType
+  qty: number
+  limit_price?: number | null
+  stop_price?: number | null
+  take_profit_price?: number | null
+  stop_loss_price?: number | null
+  broker_mode?: PaperBrokerMode
+  api_key?: string
+  api_secret?: string
+}
+
+export interface PaperResetRequest {
+  initial_cash: number
+  currency: PaperCurrency
+  broker_mode: PaperBrokerMode
+  slippage_bps: number
+}
+
+export interface PaperStrategyLogItem {
+  id: string
+  run_id: string
+  timestamp: string
+  level: string
+  message: string
+}
+
+export interface PaperStrategyRun {
+  run_id: string
+  portfolio_id: string
+  symbol: string
+  timeframe: MarketTimeframe | string
+  broker_mode: string
+  status: 'RUNNING' | 'PAUSED' | 'STOPPED' | 'ERROR' | string
+  logs: PaperStrategyLogItem[]
+}
+
+export interface RiskKillSwitchResponse {
+  halted: boolean
+  cancelled_orders: number
+  flattened_positions: number
+  audit_log_id: number
+  timestamp: string
+  message: string
+}
+
+export interface BrokerCredentialSummary {
+  broker_id: string
+  environment: string
+  configured: boolean
+  api_key_masked: string
+  whitelisted_static_ip?: string | null
+  updated_at: string
+}
+
+interface TelemetryBrokerStatus {
+  broker_id: string
+  label: string
+  configured: boolean
+  connected: boolean
+}
+
+export interface SystemTelemetryResponse {
+  outbound_ip?: string | null
+  server_time_utc: string
+  ws_clients: number
+  active_paper_runs: number
+  brokers: TelemetryBrokerStatus[]
+}
+
+export type AiStrategyFamily =
+  | 'auto'
+  | 'regime_trend'
+  | 'volatility_mean_reversion'
+  | 'compression_breakout'
+  | 'multifactor_vol_target'
+
+export type AiLlmProvider = 'offline' | 'gemini' | 'openrouter' | 'ollama'
+
+export interface AiStrategistRequest {
+  symbol: string
+  timeframe: MarketTimeframe
+  provider: MarketProviderName
+  family: AiStrategyFamily
+  prompt: string
+  llm_provider: AiLlmProvider
+  llm_api_key?: string
+  llm_model?: string
+  ollama_url?: string
+  initial_capital: number
+  risk_per_trade_pct: number
+  max_drawdown_cap_pct: number
+  slippage_bps: number
+  commission_model: CommissionModel
+  commission_pct: number
+  relaxed?: boolean
+  limit?: number
+}
+
+interface AiWindowResult {
+  window_index: number
+  is_bars: number
+  oos_bars: number
+  selected_candidate: string
+  is_return_pct: number
+  oos_return_pct: number
+  oos_trades: number
+  oos_sharpe: number
+}
+
+interface AiGateCheck {
+  gate_id: string
+  label: string
+  status: 'PASS' | 'FAIL' | string
+  observed: string
+  threshold: string
+  explanation: string
+}
+
+export interface AiStrategistProgressEvent {
+  stage: string
+  pct: number
+  detail: string
+}
+
+export interface AiStrategistResponse {
+  verdict: 'PAPER-READY' | 'REJECTED: OVERFIT / WEAK EDGE' | string
+  strategy_name: string
+  strategy_family: string
+  generation_mode: string
+  code: string
+  rationale: string
+  oos_win_rate_pct: number
+  oos_expectancy_usd: number
+  oos_profit_factor: number
+  oos_sharpe_ratio: number
+  oos_sortino_ratio: number
+  oos_max_drawdown_pct: number
+  oos_total_return_pct: number
+  oos_trade_count: number
+  wfo_efficiency: number
+  mc_drawdown_95_pct: number
+  mc_drawdown_median_pct: number
+  mc_probability_of_ruin_pct: number
+  mc_median_return_pct: number
+  windows: AiWindowResult[]
+  gates: AiGateCheck[]
+  suggestions: string[]
+  disclaimer: string
+}

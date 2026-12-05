@@ -1,0 +1,440 @@
+'use client'
+
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  CandlestickSeries,
+  createChart,
+  createSeriesMarkers,
+  HistogramSeries,
+  LineSeries,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type SeriesMarker,
+  type Time,
+} from 'lightweight-charts'
+import type {
+  ExecutionMarker,
+  LiveTick,
+  MarketProviderName,
+  MarketTimeframe,
+  OHLCVBar,
+  ProviderStatus,
+} from '@/lib/types'
+import { useTheme } from '../ThemeProvider'
+import { computeEMA, computeSMA, computeVWAP } from './indicators'
+
+interface QuantLoomChartProps {
+  symbol: string
+  bars: OHLCVBar[]
+  timeframe: MarketTimeframe
+  onTimeframeChange: (tf: MarketTimeframe) => void
+  provider: MarketProviderName
+  onProviderChange: (provider: MarketProviderName) => void
+  providerStatus: ProviderStatus | null
+  latestTick: LiveTick | null
+  markers?: ExecutionMarker[]
+  loading?: boolean
+}
+
+const TIMEFRAMES: MarketTimeframe[] = ['1m', '5m', '15m', '1h', '1d']
+const TIMEFRAME_SECONDS: Record<MarketTimeframe, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '1d': 86400,
+}
+
+const PROVIDERS: { value: MarketProviderName; label: string }[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'binance', label: 'Binance' },
+  { value: 'alpaca', label: 'Alpaca' },
+  { value: 'finnhub', label: 'Finnhub' },
+  { value: 'kotak_neo', label: 'Kotak Neo' },
+]
+
+export function QuantLoomChart({
+  symbol,
+  bars,
+  timeframe,
+  onTimeframeChange,
+  provider,
+  onProviderChange,
+  providerStatus,
+  latestTick,
+  markers = [],
+  loading = false,
+}: QuantLoomChartProps) {
+  const { theme } = useTheme()
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick', Time> | null>(null)
+  const volumeSeriesRef = useRef<ISeriesApi<'Histogram', Time> | null>(null)
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
+  const lastBarRef = useRef<OHLCVBar | null>(null)
+
+  const [overlays, setOverlays] = useState({
+    sma: true,
+    ema: true,
+    vwap: false,
+    volume: true,
+  })
+
+  const sortedBars = useMemo(() => {
+    const seen = new Set<number>()
+    return [...bars]
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .filter((bar) => {
+        if (seen.has(bar.timestamp)) return false
+        seen.add(bar.timestamp)
+        return true
+      })
+  }, [bars])
+
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container || sortedBars.length === 0) return undefined
+
+    const isDark = theme === 'dark'
+    const bg = isDark ? '#0D1117' : '#F8FAFC'
+    const grid = isDark ? '#161B22' : '#E2E8F0'
+    const textColor = isDark ? '#94A3B8' : '#334155'
+    const borderColor = isDark ? '#30363D' : '#CBD5E1'
+
+    const chart = createChart(container, {
+      autoSize: false,
+      width: container.clientWidth || 640,
+      height: container.clientHeight || 340,
+      layout: {
+        background: { color: bg },
+        textColor,
+        attributionLogo: true,
+      },
+      grid: {
+        vertLines: { color: grid },
+        horzLines: { color: grid },
+      },
+      rightPriceScale: {
+        borderColor,
+        scaleMargins: { top: 0.08, bottom: 0.1 },
+      },
+      timeScale: {
+        borderColor,
+        timeVisible: timeframe !== '1d',
+        secondsVisible: false,
+      },
+      crosshair: {
+        vertLine: { color: '#2563EB', labelBackgroundColor: '#161B22' },
+        horzLine: { color: '#2563EB', labelBackgroundColor: '#161B22' },
+      },
+    })
+
+    const candleSeries = chart.addSeries(
+      CandlestickSeries,
+      {
+        upColor: '#10B981',
+        downColor: '#F43F5E',
+        borderUpColor: '#10B981',
+        borderDownColor: '#F43F5E',
+        wickUpColor: '#10B981',
+        wickDownColor: '#F43F5E',
+      },
+      0,
+    )
+    candleSeries.setData(
+      sortedBars.map((bar) => ({
+        time: bar.timestamp as Time,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      })),
+    )
+    candleSeriesRef.current = candleSeries
+    lastBarRef.current = sortedBars.at(-1) ?? null
+
+    if (overlays.sma) {
+      const smaData = computeSMA(sortedBars, 20)
+      if (smaData.length > 0) {
+        chart
+          .addSeries(
+            LineSeries,
+            {
+              color: '#D97706',
+              lineWidth: 2,
+              priceLineVisible: false,
+            },
+            0,
+          )
+          .setData(smaData.map((pt) => ({ time: pt.time as Time, value: pt.value })))
+      }
+    }
+
+    if (overlays.ema) {
+      const emaData = computeEMA(sortedBars, 21)
+      if (emaData.length > 0) {
+        chart
+          .addSeries(
+            LineSeries,
+            {
+              color: '#2563EB',
+              lineWidth: 2,
+              priceLineVisible: false,
+            },
+            0,
+          )
+          .setData(emaData.map((pt) => ({ time: pt.time as Time, value: pt.value })))
+      }
+    }
+
+    if (overlays.vwap) {
+      const vwapData = computeVWAP(sortedBars)
+      if (vwapData.length > 0) {
+        chart
+          .addSeries(
+            LineSeries,
+            {
+              color: '#06B6D4',
+              lineWidth: 2,
+              lineStyle: 2,
+              priceLineVisible: false,
+            },
+            0,
+          )
+          .setData(vwapData.map((pt) => ({ time: pt.time as Time, value: pt.value })))
+      }
+    }
+
+    if (overlays.volume) {
+      const volumePane = chart.addPane()
+      const volumePaneIdx = volumePane.paneIndex()
+      const volumeSeries = chart.addSeries(
+        HistogramSeries,
+        {
+          priceFormat: { type: 'volume' },
+          priceScaleId: '',
+          priceLineVisible: false,
+          lastValueVisible: false,
+        },
+        volumePaneIdx,
+      )
+      volumeSeries.setData(
+        sortedBars.map((bar) => ({
+          time: bar.timestamp as Time,
+          value: bar.volume,
+          color:
+            bar.close >= bar.open
+              ? 'rgba(16, 185, 129, 0.48)'
+              : 'rgba(244, 63, 94, 0.48)',
+        })),
+      )
+      volumeSeriesRef.current = volumeSeries
+      volumePane.setHeight?.(85)
+    } else {
+      volumeSeriesRef.current = null
+    }
+
+    const plugin = createSeriesMarkers(candleSeries, [])
+    markersPluginRef.current = plugin
+
+    chart.timeScale().fitContent()
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (!entry) return
+      const width = Math.floor(entry.contentRect.width)
+      const height = Math.floor(entry.contentRect.height)
+      if (width > 0 && height > 0) {
+        chart.resize(width, height, true)
+      }
+    })
+    observer.observe(container)
+
+    return () => {
+      observer.disconnect()
+      candleSeriesRef.current = null
+      volumeSeriesRef.current = null
+      markersPluginRef.current = null
+      chart.remove()
+    }
+  }, [sortedBars, timeframe, theme, overlays])
+
+  // Apply Buy/Sell execution markers via v5 markers plugin
+  useEffect(() => {
+    const plugin = markersPluginRef.current
+    if (!plugin) return
+    const formatted: SeriesMarker<Time>[] = [...markers]
+      .sort((a, b) => a.time - b.time)
+      .map((m) => ({
+        time: m.time as Time,
+        position: m.side === 'buy' ? 'belowBar' : 'aboveBar',
+        color: m.side === 'buy' ? '#06B6D4' : '#D97706',
+        shape: m.side === 'buy' ? 'arrowUp' : 'arrowDown',
+        text: m.text ?? m.side.toUpperCase(),
+      }))
+    plugin.setMarkers(formatted)
+  }, [markers, sortedBars])
+
+  // Real-time tick updates via series.update()
+  useEffect(() => {
+    if (!latestTick || !candleSeriesRef.current || !lastBarRef.current) return
+    const prevBar = lastBarRef.current
+    const step = TIMEFRAME_SECONDS[timeframe]
+    const tickBucket = Math.floor(latestTick.timestamp / step) * step
+    const barTime = Math.max(prevBar.timestamp, tickBucket)
+
+    const nextBar: OHLCVBar =
+      barTime === prevBar.timestamp
+        ? {
+            timestamp: barTime,
+            open: prevBar.open,
+            high: Math.max(prevBar.high, latestTick.price),
+            low: Math.min(prevBar.low, latestTick.price),
+            close: latestTick.price,
+            volume: prevBar.volume,
+          }
+        : {
+            timestamp: barTime,
+            open: prevBar.close,
+            high: Math.max(prevBar.close, latestTick.price),
+            low: Math.min(prevBar.close, latestTick.price),
+            close: latestTick.price,
+            volume: 1,
+          }
+
+    lastBarRef.current = nextBar
+    candleSeriesRef.current.update({
+      time: nextBar.timestamp as Time,
+      open: nextBar.open,
+      high: nextBar.high,
+      low: nextBar.low,
+      close: nextBar.close,
+    })
+
+    if (volumeSeriesRef.current) {
+      volumeSeriesRef.current.update({
+        time: nextBar.timestamp as Time,
+        value: nextBar.volume,
+        color:
+          nextBar.close >= nextBar.open
+            ? 'rgba(16, 185, 129, 0.48)'
+            : 'rgba(244, 63, 94, 0.48)',
+      })
+    }
+  }, [latestTick, timeframe])
+
+  const displayPrice = latestTick?.price ?? sortedBars.at(-1)?.close
+  const decimals = displayPrice !== undefined && displayPrice < 10 ? 4 : 2
+
+  return (
+    <div className="flex h-full flex-col bg-[var(--ql-bg)]">
+      {/* Chart Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ql-border)] bg-[var(--ql-surface)] px-3 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="font-display font-semibold text-[var(--ql-text)]">{symbol}</span>
+          <span className="font-mono font-semibold text-[#06B6D4]">
+            {displayPrice !== undefined ? displayPrice.toFixed(decimals) : '--'}
+          </span>
+
+          {/* Timeframe Toggles */}
+          <div
+            role="group"
+            aria-label="Chart timeframe"
+            className="inline-flex items-center rounded border border-[var(--ql-border)] bg-[var(--ql-bg)] p-0.5 font-mono text-[11px]"
+          >
+            {TIMEFRAMES.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                onClick={() => onTimeframeChange(tf)}
+                className={`rounded px-1.5 py-0.5 transition ${
+                  timeframe === tf
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-[var(--ql-muted)] hover:text-[var(--ql-text)]'
+                }`}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
+
+          {/* Indicator Overlay Toggles */}
+          <div className="hidden sm:flex items-center gap-1 font-mono text-[11px]">
+            {(
+              [
+                { key: 'sma', label: 'SMA', dot: '#D97706' },
+                { key: 'ema', label: 'EMA', dot: '#2563EB' },
+                { key: 'vwap', label: 'VWAP', dot: '#06B6D4' },
+                { key: 'volume', label: 'VOL', dot: '#10B981' },
+              ] as const
+            ).map((item) => {
+              const active = overlays[item.key]
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() =>
+                    setOverlays((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                  }
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 transition ${
+                    active
+                      ? 'border-[var(--ql-border)] bg-[var(--ql-bg)] text-[var(--ql-text)]'
+                      : 'border-transparent text-[var(--ql-muted)] opacity-60 hover:opacity-100'
+                  }`}
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: item.dot }}
+                  />
+                  <span>{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Provider Switcher + Badge */}
+        <div className="flex items-center gap-2">
+          {providerStatus?.badge && (
+            <span className="rounded border border-[#D97706]/50 bg-[#D97706]/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#D97706]">
+              {providerStatus.badge}
+            </span>
+          )}
+          <select
+            aria-label="Market data provider"
+            value={provider}
+            onChange={(e) => onProviderChange(e.target.value as MarketProviderName)}
+            className="rounded border border-[var(--ql-border)] bg-[var(--ql-bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--ql-text)] outline-none focus:border-[#2563EB]"
+          >
+            {PROVIDERS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Chart Canvas */}
+      <div className="relative min-h-[260px] flex-1 w-full">
+        {loading && (
+          <div className="absolute inset-0 z-10 flex flex-col justify-between bg-[var(--ql-bg)]/85 p-4 backdrop-blur-[1px]">
+            <div className="flex items-center justify-between font-mono text-xs text-[var(--ql-muted)]">
+              <span>Loading {symbol} ({timeframe}) OHLCV stream...</span>
+              <span className="h-2 w-20 animate-pulse rounded bg-[var(--ql-border)]" />
+            </div>
+            <div className="flex flex-1 items-end gap-2 py-6">
+              {[42, 68, 55, 76, 62, 84, 58, 72, 90, 64, 78, 86].map((h, i) => (
+                <div
+                  key={i}
+                  style={{ height: `${h}%` }}
+                  className="flex-1 animate-pulse rounded-t bg-[var(--ql-surface)]"
+                />
+              ))}
+            </div>
+          </div>
+        )}
+        <div ref={containerRef} className="h-full w-full" />
+      </div>
+    </div>
+  )
+}

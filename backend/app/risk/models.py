@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from ..paper.models import Base
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class EncryptedBrokerCredential(Base):
+    __tablename__ = "encrypted_broker_credentials"
+
+    broker_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    environment: Mapped[str] = mapped_column(String(16), default="testnet")
+    encrypted_payload: Mapped[str] = mapped_column(Text)
+    api_key_masked: Mapped[str] = mapped_column(String(64), default="")
+    whitelisted_static_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utc_now,
+        onupdate=_utc_now,
+    )
+
+
+class RiskConfig(Base):
+    __tablename__ = "risk_configs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    max_order_qty: Mapped[float] = mapped_column(Float, default=1000.0)
+    max_order_notional: Mapped[float] = mapped_column(Float, default=50000.0)
+    max_daily_loss: Mapped[float] = mapped_column(Float, default=5000.0)
+    max_orders_per_sec: Mapped[int] = mapped_column(Integer, default=5)
+    max_orders_per_day: Mapped[int] = mapped_column(Integer, default=200)
+    duplicate_debounce_seconds: Mapped[float] = mapped_column(Float, default=3.0)
+    kill_switch_engaged: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utc_now,
+        onupdate=_utc_now,
+    )
+
+
+class RiskAuditLog(Base):
+    """Immutable append-only audit ledger for risk guardrails and Kill Switch actions."""
+
+    __tablename__ = "risk_audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(48), index=True)
+    actor: Mapped[str] = mapped_column(String(48), default="operator")
+    broker_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    details: Mapped[str] = mapped_column(Text)
+    cancelled_orders: Mapped[int] = mapped_column(Integer, default=0)
+    flattened_positions: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)

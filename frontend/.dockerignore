@@ -1,0 +1,21 @@
+# Frontend Docker build context hygiene
+.git
+.github
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite*
+logs/
+node_modules/
+.next/
+out/
+.venv/
+__pycache__/
+playwright-report/
+test-results/
+tests/
+e2e/
+.DS_Store
+Thumbs.db

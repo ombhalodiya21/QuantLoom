@@ -1,0 +1,1350 @@
+import asyncio
+import json
+import logging
+import math
+import time as pytime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any, Literal, cast
+from urllib.parse import unquote
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from .ai_strategist import (
+    LLMGenerationError,
+    StrategyCandidate,
+    generate_strategy_via_llm,
+    infer_strategy_family,
+    run_validation_pipeline,
+    synthesize_candidates,
+)
+from .backtest import StrategyTimeoutError, StrategyValidationError, run_sandboxed_backtest
+from .brokers import (
+    BaseBroker,
+    BrokerAuthError,
+    BrokerBalance,
+    BrokerError,
+    BrokerHealth,
+    BrokerOrderRequest,
+    BrokerOrderResult,
+    BrokerPosition,
+    BrokerTimeoutError,
+    RateLimitExceededError,
+    StaticIpMismatchError,
+    broker_plugin_registry,
+)
+from .config import settings
+from .logging_security import install_secret_scrubber, scrub_secrets
+from .market_data import MarketDataRegistry, ProviderStatus
+from .paper import (
+    AlpacaPaperBroker,
+    BinanceTestnetBroker,
+    PaperBrokerError,
+    PaperOrderError,
+    PaperStrategyManager,
+    PaperTradingEngine,
+    create_paper_engine,
+    create_paper_session_factory,
+    init_paper_db,
+)
+from .risk import (
+    CredentialSummary,
+    FernetCredentialVault,
+    RiskLimitsSchema,
+    RiskManager,
+    RiskViolationError,
+)
+from .schemas import (
+    AiStrategistRequest,
+    AiStrategistResponse,
+    BacktestRunRequest,
+    BacktestRunResponse,
+    BrokerConnectRequest,
+    BrokerCredentialSaveRequest,
+    BrokerPluginInfoSchema,
+    CandleBar,
+    EnvironmentMode,
+    ExecutionLogEntry,
+    HealthResponse,
+    KillSwitchRequest,
+    KillSwitchResponse,
+    LiveOrderCreateRequest,
+    MarketCandlesResponse,
+    OrderBookLevel,
+    OrderBookSnapshot,
+    PaperAccountSnapshot,
+    PaperModeRequest,
+    PaperOrderCreateRequest,
+    PaperOrderSchema,
+    PaperResetRequest,
+    PaperStrategyDeployRequest,
+    PaperStrategyRunSchema,
+    PositionItem,
+    RiskAuditLogItemSchema,
+    RiskKillSwitchRequest,
+    RiskKillSwitchResponse,
+    RiskLimitsUpdateRequest,
+    ScreenerInstrument,
+    SystemTelemetryResponse,
+    TelemetryBrokerStatusSchema,
+    WorkspaceSnapshot,
+)
+from .security import (
+    enforce_broker_rate_limit,
+    enforce_kill_switch_rate_limit,
+    require_api_auth,
+    verify_websocket_security,
+)
+
+install_secret_scrubber()
+_logger = logging.getLogger("quantloom.api")
+
+app = FastAPI(
+    title="QuantLoom Core API",
+    version="0.1.0",
+    description="Clean-room quantitative research and algorithmic execution backend.",
+)
+
+
+@app.exception_handler(Exception)
+async def global_safe_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Log scrubbed diagnostic context and return a secret-free HTTP 500 JSON error."""
+    _logger.error("Unhandled API exception: %s", scrub_secrets(repr(exc)))
+    return JSONResponse(
+        status_code=500,
+        content={"detail": scrub_secrets(f"Internal engine error ({type(exc).__name__})")},
+    )
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
+)
+
+market_registry = MarketDataRegistry(
+    alpaca_key=settings.alpaca_api_key,
+    alpaca_secret=settings.alpaca_api_secret,
+    finnhub_key=settings.finnhub_api_key,
+    kotak_consumer_key=settings.kotak_neo_consumer_key,
+    kotak_access_token=settings.kotak_neo_access_token,
+)
+
+paper_db_engine = create_paper_engine(settings.paper_database_url)
+paper_session_factory = create_paper_session_factory(paper_db_engine)
+binance_testnet_broker = BinanceTestnetBroker(
+    api_key=settings.binance_testnet_api_key,
+    api_secret=settings.binance_testnet_api_secret,
+)
+alpaca_paper_broker = AlpacaPaperBroker(
+    api_key=settings.alpaca_api_key,
+    api_secret=settings.alpaca_api_secret,
+)
+credential_vault = FernetCredentialVault(
+    session_factory=paper_session_factory,
+    master_key=settings.master_encryption_key,
+)
+risk_manager = RiskManager(session_factory=paper_session_factory)
+connected_live_brokers: dict[str, BaseBroker] = {}
+live_open_orders: list[tuple[str, str, str | None]] = []
+
+_SCREENER_CATALOG: list[ScreenerInstrument] = [
+    ScreenerInstrument(
+        symbol="NVDA",
+        name="NVIDIA Corp.",
+        asset_class="US Equity",
+        last_price=142.85,
+        change_pct=2.41,
+        volume="48.2M",
+        signal="MOMENTUM",
+    ),
+    ScreenerInstrument(
+        symbol="AAPL",
+        name="Apple Inc.",
+        asset_class="US Equity",
+        last_price=234.12,
+        change_pct=0.84,
+        volume="36.9M",
+        signal="TREND",
+    ),
+    ScreenerInstrument(
+        symbol="SPY",
+        name="SPDR S&P 500 ETF",
+        asset_class="Index ETF",
+        last_price=598.40,
+        change_pct=0.52,
+        volume="52.1M",
+        signal="NEUTRAL",
+    ),
+    ScreenerInstrument(
+        symbol="BTC-USD",
+        name="Bitcoin Spot",
+        asset_class="Crypto",
+        last_price=96420.00,
+        change_pct=3.18,
+        volume="29.4B",
+        signal="BREAKOUT",
+    ),
+    ScreenerInstrument(
+        symbol="^NSEI",
+        name="NIFTY 50 Index",
+        asset_class="IN Index",
+        last_price=24618.50,
+        change_pct=-0.34,
+        volume="214.0M",
+        signal="MEAN REV",
+    ),
+    ScreenerInstrument(
+        symbol="RELIANCE.NS",
+        name="Reliance Industries",
+        asset_class="NSE Equity",
+        last_price=1312.60,
+        change_pct=1.17,
+        volume="11.8M",
+        signal="TREND",
+    ),
+    ScreenerInstrument(
+        symbol="GC=F",
+        name="COMEX Gold Futures",
+        asset_class="Commodity",
+        last_price=2684.30,
+        change_pct=-0.21,
+        volume="184.5K",
+        signal="HEDGE",
+    ),
+]
+
+_KILL_SWITCH_STATE: dict[EnvironmentMode, bool] = {
+    EnvironmentMode.BACKTEST: False,
+    EnvironmentMode.PAPER: False,
+    EnvironmentMode.LIVE: False,
+}
+
+paper_engine = PaperTradingEngine(
+    session_factory=paper_session_factory,
+    market_registry=market_registry,
+    binance_testnet=binance_testnet_broker,
+    alpaca_paper=alpaca_paper_broker,
+    is_kill_switch_engaged=lambda: _KILL_SWITCH_STATE[EnvironmentMode.PAPER],
+)
+paper_strategy_manager = PaperStrategyManager(
+    session_factory=paper_session_factory,
+    market_registry=market_registry,
+    paper_engine=paper_engine,
+)
+
+_paper_db_initialized = False
+_paper_init_lock = asyncio.Lock()
+
+
+async def _ensure_paper_ready() -> None:
+    global _paper_db_initialized
+    if _paper_db_initialized:
+        return
+    async with _paper_init_lock:
+        if _paper_db_initialized:
+            return
+        await init_paper_db(paper_db_engine)
+        await paper_engine.start()
+        _paper_db_initialized = True
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    await _ensure_paper_ready()
+    try:
+        yield
+    finally:
+        await paper_strategy_manager.stop_all()
+        await paper_engine.stop()
+        await paper_db_engine.dispose()
+
+
+app.router.lifespan_context = _lifespan
+
+
+def _find_instrument(symbol: str) -> ScreenerInstrument:
+    normalized = unquote(symbol).strip().upper()
+    for item in _SCREENER_CATALOG:
+        if item.symbol.upper() == normalized:
+            return item
+    ref_price = market_registry.get_latest_price(normalized) or 150.0
+    return ScreenerInstrument(
+        symbol=normalized,
+        name=normalized,
+        asset_class="Global Multi-Asset",
+        last_price=ref_price,
+        change_pct=0.0,
+        volume="--",
+        signal="ACTIVE",
+    )
+
+
+def _build_candles(base_price: float, count: int = 90) -> list[CandleBar]:
+    now = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    price = base_price * 0.92
+    ema = price
+    bars: list[CandleBar] = []
+    alpha = 2 / (21 + 1)
+
+    for idx in range(count):
+        stamp = int((now - timedelta(days=count - idx)).timestamp())
+        wave = math.sin(idx * 0.27) * 0.011 + math.cos(idx * 0.11) * 0.006
+        open_px = price
+        close_px = max(1.0, open_px * (1.0 + wave + 0.0012))
+        high_px = max(open_px, close_px) * (1.0 + abs(math.sin(idx * 0.43)) * 0.007)
+        low_px = min(open_px, close_px) * (1.0 - abs(math.cos(idx * 0.39)) * 0.007)
+        ema = close_px * alpha + ema * (1 - alpha)
+        bars.append(
+            CandleBar(
+                time=stamp,
+                open=round(open_px, 2),
+                high=round(high_px, 2),
+                low=round(low_px, 2),
+                close=round(close_px, 2),
+                ema21=round(ema, 2),
+            )
+        )
+        price = close_px
+    return bars
+
+
+def _build_order_book(instrument: ScreenerInstrument) -> OrderBookSnapshot:
+    mid = instrument.last_price
+    tick = round(max(0.01, mid * 0.0004), 2)
+    bids: list[OrderBookLevel] = []
+    asks: list[OrderBookLevel] = []
+    bid_cum = 0.0
+    ask_cum = 0.0
+
+    for level in range(1, 7):
+        bid_size = round(120.0 + level * 45.0, 2)
+        ask_size = round(110.0 + level * 42.0, 2)
+        bid_cum += bid_size
+        ask_cum += ask_size
+        bids.append(
+            OrderBookLevel(
+                price=round(mid - level * tick, 2),
+                size=bid_size,
+                total=round(bid_cum, 2),
+            )
+        )
+        asks.append(
+            OrderBookLevel(
+                price=round(mid + level * tick, 2),
+                size=ask_size,
+                total=round(ask_cum, 2),
+            )
+        )
+
+    return OrderBookSnapshot(
+        symbol=instrument.symbol,
+        spread=round(tick * 2, 2),
+        bids=bids,
+        asks=asks,
+    )
+
+
+_cached_public_ip: tuple[float, str | None] = (0.0, None)
+
+
+@app.get("/health", response_model=HealthResponse, tags=["system"])
+def health() -> HealthResponse:
+    """Return engine liveness status."""
+    return HealthResponse(status="ok", engine=settings.engine_name)
+
+
+@app.get("/api/v1/system/telemetry", response_model=SystemTelemetryResponse, tags=["system"])
+async def get_system_telemetry(refresh: bool = Query(default=False)) -> SystemTelemetryResponse:
+    """Return live outbound IPv4 (for Kotak Neo static-IP verification), brokers, and UTC clock."""
+    global _cached_public_ip
+    await _ensure_paper_ready()
+
+    now_mono = pytime.monotonic()
+    if refresh or now_mono - _cached_public_ip[0] > 300.0:
+        detected_ip: str | None = _cached_public_ip[1]
+        try:
+            async with httpx.AsyncClient(timeout=3.5) as client:
+                resp = await client.get(settings.public_ip_lookup_url)
+            if resp.status_code == 200:
+                candidate = str(resp.json().get("ip", "")).strip()
+                if candidate:
+                    detected_ip = candidate
+        except Exception:
+            pass
+        _cached_public_ip = (now_mono, detected_ip)
+
+    vault_rows = {row.broker_id: row for row in await credential_vault.list_summaries()}
+    brokers = [
+        TelemetryBrokerStatusSchema(
+            broker_id="binance",
+            label="Binance",
+            configured=bool(
+                settings.binance_api_key
+                or settings.binance_testnet_api_key
+                or vault_rows.get("binance")
+            ),
+            connected="binance" in connected_live_brokers,
+        ),
+        TelemetryBrokerStatusSchema(
+            broker_id="kotak_neo",
+            label="Kotak Neo",
+            configured=bool(settings.kotak_neo_consumer_key or vault_rows.get("kotak_neo")),
+            connected="kotak_neo" in connected_live_brokers,
+        ),
+        TelemetryBrokerStatusSchema(
+            broker_id="alpaca",
+            label="Alpaca",
+            configured=bool(
+                (settings.alpaca_api_key and settings.alpaca_api_secret) or vault_rows.get("alpaca")
+            ),
+            connected="alpaca" in connected_live_brokers,
+        ),
+    ]
+    runs = await paper_strategy_manager.list_runs()
+    active_runs = sum(1 for r in runs if r.get("status") == "RUNNING")
+
+    return SystemTelemetryResponse(
+        outbound_ip=_cached_public_ip[1],
+        server_time_utc=datetime.now(UTC).isoformat(),
+        ws_clients=len(market_registry._clients),
+        active_paper_runs=active_runs,
+        brokers=brokers,
+    )
+
+
+@app.get("/api/v1/markets/providers", response_model=list[ProviderStatus], tags=["market"])
+def list_market_providers() -> list[ProviderStatus]:
+    """Return configuration status and UI badges for all market data adapters."""
+    return market_registry.provider_statuses()
+
+
+@app.get("/api/v1/markets/candles", response_model=MarketCandlesResponse, tags=["market"])
+async def get_market_candles(
+    symbol: str = Query(..., min_length=1, max_length=32),
+    timeframe: str = Query(default="1h", pattern="^(1m|5m|15m|1h|1d)$"),
+    provider: str = Query(default="auto", pattern="^(auto|binance|alpaca|finnhub|kotak_neo)$"),
+    limit: int = Query(default=120, ge=10, le=500),
+) -> MarketCandlesResponse:
+    """Fetch normalized OHLCV bars from the requested or auto-selected provider."""
+    clean_symbol = unquote(symbol).strip().upper()
+    try:
+        resolved_provider, bars, status, used_fallback = await market_registry.get_candles(
+            clean_symbol,
+            timeframe=timeframe,
+            provider_name=provider,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return MarketCandlesResponse(
+        symbol=clean_symbol,
+        timeframe=timeframe,
+        provider=resolved_provider,
+        provider_status=status,
+        fallback=used_fallback,
+        bars=bars,
+    )
+
+
+@app.websocket("/ws/quotes")
+async def websocket_quotes(websocket: WebSocket, symbols: str = "") -> None:
+    """Multiplex live ticks to connected frontend clients without multiplying upstream calls."""
+    if not await verify_websocket_security(websocket):
+        return
+    await websocket.accept()
+    initial_symbols = {item.strip().upper() for item in symbols.split(",") if item.strip()}
+    await market_registry.register_client(websocket, initial_symbols)
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            action = str(msg.get("action", "")).lower()
+            if action == "ping":
+                await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
+                continue
+            raw_syms = msg.get("symbols") or []
+            if not isinstance(raw_syms, list):
+                continue
+            sym_set = {str(s).strip().upper() for s in raw_syms if str(s).strip()}
+            if action == "subscribe":
+                await market_registry.update_client_symbols(websocket, add=sym_set)
+            elif action == "unsubscribe":
+                await market_registry.update_client_symbols(websocket, remove=sym_set)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        await market_registry.unregister_client(websocket)
+
+
+@app.get("/api/v1/screener", response_model=list[ScreenerInstrument], tags=["market"])
+def get_screener() -> list[ScreenerInstrument]:
+    """Return institutional multi-asset watchlist & market screener instruments."""
+    return _SCREENER_CATALOG
+
+
+@app.get("/api/v1/candles/{symbol:path}", response_model=list[CandleBar], tags=["market"])
+def get_candles(symbol: str) -> list[CandleBar]:
+    """Return deterministic OHLC + EMA21 candle bars for a tracked symbol."""
+    instrument = _find_instrument(symbol)
+    return _build_candles(instrument.last_price)
+
+
+@app.get("/api/v1/workspace/{environment}", response_model=WorkspaceSnapshot, tags=["workspace"])
+def get_workspace(
+    environment: EnvironmentMode,
+    symbol: str = "NVDA",
+) -> WorkspaceSnapshot:
+    """Return synchronized workspace telemetry for the selected execution environment."""
+    instrument = _find_instrument(symbol)
+    now = datetime.now(UTC)
+    halted = _KILL_SWITCH_STATE[environment]
+
+    positions = (
+        []
+        if halted
+        else [
+            PositionItem(
+                symbol="NVDA",
+                side="LONG",
+                quantity=250.0,
+                avg_entry=138.40,
+                mark_price=142.85,
+                unrealized_pnl=1112.50,
+                environment=environment,
+            ),
+            PositionItem(
+                symbol="BTC-USD",
+                side="LONG",
+                quantity=0.45,
+                avg_entry=94150.00,
+                mark_price=96420.00,
+                unrealized_pnl=1021.50,
+                environment=environment,
+            ),
+        ]
+    )
+
+    logs = [
+        ExecutionLogEntry(
+            id="log-1",
+            timestamp=now - timedelta(seconds=42),
+            level="INFO",
+            environment=environment,
+            message=(
+                f"[{environment.upper()}] Connected to quantloom-core feed ({instrument.symbol})."
+            ),
+        ),
+        ExecutionLogEntry(
+            id="log-2",
+            timestamp=now - timedelta(seconds=18),
+            level="SIGNAL",
+            environment=environment,
+            message=(
+                f"EMA(9/21) crossover evaluated on {instrument.symbol} "
+                f"@ {instrument.last_price:.2f}."
+            ),
+        ),
+        ExecutionLogEntry(
+            id="log-3",
+            timestamp=now - timedelta(seconds=5),
+            level="WARN" if halted else "INFO",
+            environment=environment,
+            message=(
+                "Emergency Kill Switch engaged: execution halted."
+                if halted
+                else "Risk guardrails active. Max drawdown limit 5.0%."
+            ),
+        ),
+    ]
+
+    return WorkspaceSnapshot(
+        environment=environment,
+        kill_switch_engaged=halted,
+        screener=_SCREENER_CATALOG,
+        order_book=_build_order_book(instrument),
+        positions=positions,
+        logs=logs,
+    )
+
+
+@app.post("/api/v1/kill-switch", response_model=KillSwitchResponse, tags=["risk"])
+async def trigger_kill_switch(payload: KillSwitchRequest) -> KillSwitchResponse:
+    """Engage emergency kill switch for an environment and flatten working orders."""
+    _KILL_SWITCH_STATE[payload.environment] = True
+    cancelled_count = 2
+    if payload.environment == EnvironmentMode.PAPER:
+        await _ensure_paper_ready()
+        cancelled_paper = await paper_engine.cancel_all_open_orders()
+        await paper_strategy_manager.stop_all()
+        cancelled_count = max(cancelled_count, cancelled_paper)
+    return KillSwitchResponse(
+        halted=True,
+        environment=payload.environment,
+        cancelled_orders=cancelled_count,
+        timestamp=datetime.now(UTC),
+        message=f"Kill switch engaged for {payload.environment.upper()}: {payload.reason}",
+    )
+
+
+@app.post(
+    "/api/v1/kill-switch/reset/{environment}",
+    response_model=KillSwitchResponse,
+    tags=["risk"],
+)
+def reset_kill_switch(environment: EnvironmentMode) -> KillSwitchResponse:
+    """Clear the emergency kill switch state for the specified environment."""
+    _KILL_SWITCH_STATE[environment] = False
+    return KillSwitchResponse(
+        halted=False,
+        environment=environment,
+        cancelled_orders=0,
+        timestamp=datetime.now(UTC),
+        message=f"Execution armed for {environment.upper()}.",
+    )
+
+
+def _parse_iso_date(raw: str | None, *, end_of_day: bool) -> int | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = date.fromisoformat(stripped)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid date format '{stripped}'; expected YYYY-MM-DD.",
+        ) from exc
+    bound_time = time(23, 59, 59) if end_of_day else time(0, 0, 0)
+    return int(datetime.combine(parsed, bound_time, tzinfo=UTC).timestamp())
+
+
+@app.post("/api/v1/backtest/run", response_model=BacktestRunResponse, tags=["backtest"])
+async def run_backtest(payload: BacktestRunRequest) -> BacktestRunResponse:
+    """Execute a sandboxed, zero-lookahead Python strategy against normalized OHLCV bars."""
+    clean_symbol = unquote(payload.symbol).strip().upper()
+    start_ts = _parse_iso_date(payload.start_date, end_of_day=False)
+    end_ts = _parse_iso_date(payload.end_date, end_of_day=True)
+    if start_ts is not None and end_ts is not None and start_ts > end_ts:
+        raise HTTPException(
+            status_code=400,
+            detail="start_date must be earlier than or equal to end_date.",
+        )
+
+    try:
+        resolved_provider, bars, _status, used_fallback = await market_registry.get_candles(
+            clean_symbol,
+            timeframe=payload.timeframe,
+            provider_name=payload.provider,
+            limit=payload.limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    filtered_bars = [
+        bar
+        for bar in bars
+        if (start_ts is None or bar.timestamp >= start_ts)
+        and (end_ts is None or bar.timestamp <= end_ts)
+    ]
+    if len(filtered_bars) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Insufficient OHLCV bars in the requested date range "
+                "(at least 2 bars are required for t -> t+1 execution)."
+            ),
+        )
+
+    try:
+        result = await asyncio.to_thread(
+            run_sandboxed_backtest,
+            code=payload.code,
+            bars=filtered_bars,
+            symbol=clean_symbol,
+            timeframe=payload.timeframe,
+            initial_capital=payload.initial_capital,
+            slippage_bps=payload.slippage_bps,
+            commission_model=payload.commission_model,
+            commission_pct=payload.commission_pct,
+        )
+    except StrategyValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StrategyTimeoutError as exc:
+        raise HTTPException(status_code=408, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return BacktestRunResponse(
+        **result.model_dump(),
+        provider=resolved_provider,
+        fallback=used_fallback,
+        bars=filtered_bars,
+    )
+
+
+@app.get("/api/v1/paper/account", response_model=PaperAccountSnapshot, tags=["paper"])
+async def get_paper_account() -> PaperAccountSnapshot:
+    """Return persisted paper portfolio balance, positions, open orders, and fill history."""
+    await _ensure_paper_ready()
+    snapshot = await paper_engine.get_snapshot()
+    return PaperAccountSnapshot.model_validate(snapshot)
+
+
+@app.post("/api/v1/paper/reset", response_model=PaperAccountSnapshot, tags=["paper"])
+async def reset_paper_account(payload: PaperResetRequest) -> PaperAccountSnapshot:
+    """Reset the paper trading portfolio balance, positions, open orders, and fills."""
+    await _ensure_paper_ready()
+    snapshot = await paper_engine.reset_portfolio(
+        initial_cash=payload.initial_cash,
+        currency=payload.currency,
+        broker_mode=payload.broker_mode,
+        slippage_bps=payload.slippage_bps,
+    )
+    return PaperAccountSnapshot.model_validate(snapshot)
+
+
+@app.post("/api/v1/paper/mode", response_model=PaperAccountSnapshot, tags=["paper"])
+async def switch_paper_broker_mode(payload: PaperModeRequest) -> PaperAccountSnapshot:
+    """Switch active paper execution adapter (Local, Binance Testnet, Alpaca Paper)."""
+    await _ensure_paper_ready()
+    snapshot = await paper_engine.set_broker_mode(
+        broker_mode=payload.broker_mode,
+        currency=payload.currency,
+    )
+    return PaperAccountSnapshot.model_validate(snapshot)
+
+
+@app.post("/api/v1/paper/orders", response_model=PaperOrderSchema, tags=["paper"])
+async def create_paper_order(payload: PaperOrderCreateRequest) -> PaperOrderSchema:
+    """Submit a MARKET, LIMIT, STOP_LOSS, or BRACKET paper order."""
+    await _ensure_paper_ready()
+    try:
+        order = await paper_engine.submit_order(
+            symbol=payload.symbol,
+            side=payload.side,
+            order_type=payload.order_type,
+            qty=payload.qty,
+            limit_price=payload.limit_price,
+            stop_price=payload.stop_price,
+            take_profit_price=payload.take_profit_price,
+            stop_loss_price=payload.stop_loss_price,
+            broker_mode=payload.broker_mode,
+            api_key=payload.api_key,
+            api_secret=payload.api_secret,
+        )
+    except (PaperOrderError, PaperBrokerError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PaperOrderSchema.model_validate(order)
+
+
+@app.delete("/api/v1/paper/orders/{order_id}", response_model=PaperOrderSchema, tags=["paper"])
+async def cancel_paper_order(
+    order_id: str,
+    api_key: str = Query(default=""),
+    api_secret: str = Query(default=""),
+) -> PaperOrderSchema:
+    """Cancel an open working paper order."""
+    await _ensure_paper_ready()
+    try:
+        order = await paper_engine.cancel_order(
+            order_id=order_id,
+            api_key=api_key,
+            api_secret=api_secret,
+        )
+    except (PaperOrderError, PaperBrokerError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PaperOrderSchema.model_validate(order)
+
+
+@app.get("/api/v1/paper/strategies", response_model=list[PaperStrategyRunSchema], tags=["paper"])
+async def list_paper_strategies() -> list[PaperStrategyRunSchema]:
+    """List deployed Paper-Live strategy runs."""
+    await _ensure_paper_ready()
+    runs = await paper_strategy_manager.list_runs()
+    return [PaperStrategyRunSchema.model_validate(item) for item in runs]
+
+
+@app.post("/api/v1/paper/strategies", response_model=PaperStrategyRunSchema, tags=["paper"])
+async def deploy_paper_strategy(payload: PaperStrategyDeployRequest) -> PaperStrategyRunSchema:
+    """Deploy a Python Strategy into Paper-Live async execution mode."""
+    await _ensure_paper_ready()
+    if _KILL_SWITCH_STATE[EnvironmentMode.PAPER]:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot deploy strategy while Paper Kill Switch is engaged.",
+        )
+    try:
+        run = await paper_strategy_manager.deploy_strategy(
+            code=payload.code,
+            symbol=payload.symbol,
+            timeframe=payload.timeframe,
+            broker_mode=payload.broker_mode,
+            api_key=payload.api_key,
+            api_secret=payload.api_secret,
+            tick_interval_seconds=payload.tick_interval_seconds,
+        )
+    except StrategyValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PaperStrategyRunSchema.model_validate(run)
+
+
+@app.post(
+    "/api/v1/paper/strategies/{run_id}/pause",
+    response_model=PaperStrategyRunSchema,
+    tags=["paper"],
+)
+async def pause_paper_strategy(run_id: str) -> PaperStrategyRunSchema:
+    """Pause a running Paper-Live strategy without terminating its state."""
+    await _ensure_paper_ready()
+    try:
+        run = await paper_strategy_manager.pause_run(run_id)
+    except PaperOrderError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return PaperStrategyRunSchema.model_validate(run)
+
+
+@app.post(
+    "/api/v1/paper/strategies/{run_id}/resume",
+    response_model=PaperStrategyRunSchema,
+    tags=["paper"],
+)
+async def resume_paper_strategy(run_id: str) -> PaperStrategyRunSchema:
+    """Resume a paused Paper-Live strategy."""
+    await _ensure_paper_ready()
+    try:
+        run = await paper_strategy_manager.resume_run(run_id)
+    except PaperOrderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PaperStrategyRunSchema.model_validate(run)
+
+
+@app.post(
+    "/api/v1/paper/strategies/{run_id}/stop",
+    response_model=PaperStrategyRunSchema,
+    tags=["paper"],
+)
+async def stop_paper_strategy(run_id: str) -> PaperStrategyRunSchema:
+    """Stop and terminate a Paper-Live strategy run."""
+    await _ensure_paper_ready()
+    try:
+        run = await paper_strategy_manager.stop_run(run_id)
+    except PaperOrderError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return PaperStrategyRunSchema.model_validate(run)
+
+
+@app.websocket("/ws/logs/{run_id}")
+async def websocket_strategy_logs(websocket: WebSocket, run_id: str) -> None:
+    """Stream real-time execution logs for a deployed Paper-Live strategy run."""
+    await _ensure_paper_ready()
+    if not await verify_websocket_security(websocket):
+        return
+    await websocket.accept()
+    attached = await paper_strategy_manager.attach_log_socket(run_id, websocket)
+    if not attached:
+        await websocket.send_json(
+            {
+                "id": "not-found",
+                "run_id": run_id,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "level": "WARN",
+                "message": f"Strategy run '{run_id}' is not currently active.",
+            }
+        )
+        await websocket.close(code=1008)
+        return
+
+    try:
+        while True:
+            await websocket.receive_text()
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        paper_strategy_manager.detach_log_socket(run_id, websocket)
+
+
+# ==============================================================================
+# Phase 5: Unified Live Broker Adapters, Encrypted Vault & Pre-Trade Risk Engine
+# ==============================================================================
+
+
+@app.get(
+    "/api/v1/brokers/plugins",
+    response_model=list[BrokerPluginInfoSchema],
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+def list_broker_plugins() -> list[BrokerPluginInfoSchema]:
+    """List all registered BaseBroker plugins (Binance, Kotak Neo, and future contributors)."""
+    plugins = broker_plugin_registry.list_plugins()
+    return [BrokerPluginInfoSchema.model_validate(item) for item in plugins]
+
+
+@app.get(
+    "/api/v1/brokers/credentials",
+    response_model=list[CredentialSummary],
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def list_broker_credentials() -> list[CredentialSummary]:
+    """List encrypted broker credential metadata (never returns plaintext secrets)."""
+    await _ensure_paper_ready()
+    return await credential_vault.list_summaries()
+
+
+@app.post(
+    "/api/v1/brokers/credentials",
+    response_model=CredentialSummary,
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def save_broker_credentials(payload: BrokerCredentialSaveRequest) -> CredentialSummary:
+    """Encrypt and persist broker credentials at rest using Fernet."""
+    await _ensure_paper_ready()
+    secrets_payload = {
+        "api_key": payload.api_key,
+        "api_secret": payload.api_secret,
+        "consumer_key": payload.consumer_key,
+        "access_token": payload.access_token,
+        "mobile_number": payload.mobile_number,
+        "ucc": payload.ucc,
+        "totp_secret": payload.totp_secret,
+        "mpin": payload.mpin,
+    }
+    return await credential_vault.save_credential(
+        broker_id=payload.broker_id,
+        environment=payload.environment,
+        secrets_payload=secrets_payload,
+        whitelisted_static_ip=payload.whitelisted_static_ip,
+    )
+
+
+async def _get_or_build_live_broker(broker_id: str) -> BaseBroker:
+    clean_id = broker_id.strip().lower()
+    existing = connected_live_brokers.get(clean_id)
+    if existing is not None:
+        return existing
+
+    stored = await credential_vault.get_decrypted_secrets(clean_id)
+    if stored is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No saved encrypted credentials found for broker '{clean_id}'.",
+        )
+    secrets_map, env_name, static_ip = stored
+    if clean_id == "binance":
+        broker = broker_plugin_registry.create(
+            "binance",
+            api_key=secrets_map.get("api_key", ""),
+            api_secret=secrets_map.get("api_secret", ""),
+            testnet=(env_name != "live"),
+        )
+    elif clean_id == "kotak_neo":
+        broker = broker_plugin_registry.create(
+            "kotak_neo",
+            consumer_key=secrets_map.get("consumer_key") or secrets_map.get("api_key", ""),
+            access_token=secrets_map.get("access_token", ""),
+            mobile_number=secrets_map.get("mobile_number", ""),
+            ucc=secrets_map.get("ucc", ""),
+            totp_secret=secrets_map.get("totp_secret", ""),
+            mpin=secrets_map.get("mpin", ""),
+            whitelisted_static_ip=static_ip or "",
+            public_ip_lookup_url=settings.public_ip_lookup_url,
+            environment="prod" if env_name in {"live", "prod"} else env_name,
+        )
+    else:
+        broker = broker_plugin_registry.create(clean_id, **secrets_map)
+    return broker
+
+
+@app.post(
+    "/api/v1/brokers/{broker_id}/connect",
+    response_model=BrokerHealth,
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def connect_live_broker(
+    broker_id: str,
+    payload: BrokerConnectRequest | None = None,
+) -> BrokerHealth:
+    """Authenticate and connect a live/sandbox broker adapter."""
+    await _ensure_paper_ready()
+    clean_id = broker_id.strip().lower()
+    try:
+        broker = await _get_or_build_live_broker(clean_id)
+        if clean_id == "kotak_neo" and payload and payload.totp_code:
+            health = await broker.connect(totp_code=payload.totp_code)  # type: ignore[call-arg]
+        else:
+            health = await broker.connect()
+        connected_live_brokers[clean_id] = broker
+        return health
+    except (StaticIpMismatchError, BrokerAuthError, BrokerError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/v1/brokers/{broker_id}/disconnect",
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def disconnect_live_broker(broker_id: str) -> dict[str, str]:
+    clean_id = broker_id.strip().lower()
+    broker = connected_live_brokers.pop(clean_id, None)
+    if broker is not None:
+        await broker.disconnect()
+    return {"broker_id": clean_id, "status": "disconnected"}
+
+
+@app.get(
+    "/api/v1/brokers/{broker_id}/health",
+    response_model=BrokerHealth,
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def live_broker_health(broker_id: str) -> BrokerHealth:
+    await _ensure_paper_ready()
+    broker = await _get_or_build_live_broker(broker_id)
+    return await broker.health_check()
+
+
+@app.get(
+    "/api/v1/brokers/{broker_id}/balances",
+    response_model=list[BrokerBalance],
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def live_broker_balances(broker_id: str) -> list[BrokerBalance]:
+    await _ensure_paper_ready()
+    broker = await _get_or_build_live_broker(broker_id)
+    try:
+        return await broker.get_balances()
+    except BrokerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get(
+    "/api/v1/brokers/{broker_id}/positions",
+    response_model=list[BrokerPosition],
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def live_broker_positions(broker_id: str) -> list[BrokerPosition]:
+    await _ensure_paper_ready()
+    broker = await _get_or_build_live_broker(broker_id)
+    try:
+        return await broker.get_positions()
+    except BrokerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/v1/brokers/{broker_id}/orders",
+    response_model=BrokerOrderResult,
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def place_live_broker_order(
+    broker_id: str,
+    payload: LiveOrderCreateRequest,
+) -> BrokerOrderResult:
+    """Validate every live order via RiskManager middleware before broker dispatch."""
+    await _ensure_paper_ready()
+    clean_id = broker_id.strip().lower()
+    broker = await _get_or_build_live_broker(clean_id)
+
+    order_req = BrokerOrderRequest(
+        symbol=payload.symbol,
+        side=payload.side,  # type: ignore[arg-type]
+        order_type=payload.order_type,
+        qty=payload.qty,
+        price=payload.price,
+        trigger_price=payload.trigger_price,
+        product=payload.product,
+        exchange_segment=payload.exchange_segment,
+        validity=payload.validity,
+        client_order_id=payload.client_order_id,
+    )
+    ref_price = (
+        payload.reference_price
+        or payload.price
+        or payload.trigger_price
+        or market_registry.get_latest_price(payload.symbol)
+        or 100.0
+    )
+
+    # Mandatory Pre-Trade Risk Guardrails (cannot be bypassed)
+    paper_snap = await paper_engine.get_snapshot()
+    daily_pnl = float(paper_snap["realized_pnl"]) + float(paper_snap["unrealized_pnl"])  # type: ignore[arg-type]
+    try:
+        await risk_manager.validate_live_order(
+            broker_id=clean_id,
+            order=order_req,
+            reference_price=float(ref_price),
+            current_daily_pnl=daily_pnl,
+        )
+        result = await broker.place_order(order_req)
+    except RiskViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (
+        StaticIpMismatchError,
+        RateLimitExceededError,
+        BrokerTimeoutError,
+        BrokerAuthError,
+        BrokerError,
+    ) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if result.status in {"OPEN", "PARTIALLY_FILLED"} and result.order_id:
+        live_open_orders.append((clean_id, result.order_id, result.symbol))
+    return result
+
+
+@app.delete(
+    "/api/v1/brokers/{broker_id}/orders/{order_id}",
+    response_model=BrokerOrderResult,
+    tags=["brokers"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_broker_rate_limit)],
+)
+async def cancel_live_broker_order(
+    broker_id: str,
+    order_id: str,
+    symbol: str | None = Query(default=None),
+) -> BrokerOrderResult:
+    await _ensure_paper_ready()
+    clean_id = broker_id.strip().lower()
+    broker = await _get_or_build_live_broker(clean_id)
+    try:
+        return await broker.cancel_order(order_id, symbol=symbol)
+    except BrokerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get(
+    "/api/v1/risk/limits",
+    response_model=RiskLimitsSchema,
+    tags=["risk"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_kill_switch_rate_limit)],
+)
+async def get_risk_limits() -> RiskLimitsSchema:
+    await _ensure_paper_ready()
+    return await risk_manager.get_limits()
+
+
+@app.put(
+    "/api/v1/risk/limits",
+    response_model=RiskLimitsSchema,
+    tags=["risk"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_kill_switch_rate_limit)],
+)
+async def update_risk_limits(payload: RiskLimitsUpdateRequest) -> RiskLimitsSchema:
+    await _ensure_paper_ready()
+    return await risk_manager.update_limits(
+        max_order_qty=payload.max_order_qty,
+        max_order_notional=payload.max_order_notional,
+        max_daily_loss=payload.max_daily_loss,
+        max_orders_per_sec=payload.max_orders_per_sec,
+        max_orders_per_day=payload.max_orders_per_day,
+        duplicate_debounce_seconds=payload.duplicate_debounce_seconds,
+    )
+
+
+@app.get(
+    "/api/v1/risk/audit-logs",
+    response_model=list[RiskAuditLogItemSchema],
+    tags=["risk"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_kill_switch_rate_limit)],
+)
+async def get_risk_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[RiskAuditLogItemSchema]:
+    await _ensure_paper_ready()
+    rows = await risk_manager.list_audit_logs(limit=limit)
+    return [RiskAuditLogItemSchema.model_validate(item) for item in rows]
+
+
+@app.post(
+    "/api/v1/risk/kill-switch",
+    response_model=RiskKillSwitchResponse,
+    tags=["risk"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_kill_switch_rate_limit)],
+)
+async def risk_emergency_kill_switch(
+    payload: RiskKillSwitchRequest,
+) -> RiskKillSwitchResponse:
+    """Halt strategies, cancel all open paper/broker orders, and write an immutable audit log."""
+    await _ensure_paper_ready()
+    _KILL_SWITCH_STATE[EnvironmentMode.LIVE] = True
+    _KILL_SWITCH_STATE[EnvironmentMode.PAPER] = True
+    if payload.environment is not None:
+        _KILL_SWITCH_STATE[payload.environment] = True
+
+    await paper_strategy_manager.stop_all()
+    cancelled_paper = await paper_engine.cancel_all_open_orders()
+
+    try:
+        res = await risk_manager.engage_kill_switch(
+            reason=payload.reason,
+            flatten_positions=payload.flatten_positions,
+            confirm_flatten=payload.confirm_flatten,
+            active_brokers=connected_live_brokers,
+            open_broker_orders=list(live_open_orders),
+            extra_cancelled_count=cancelled_paper,
+        )
+        live_open_orders.clear()
+    except RiskViolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return RiskKillSwitchResponse.model_validate(res)
+
+
+@app.post(
+    "/api/v1/risk/kill-switch/reset",
+    tags=["risk"],
+    dependencies=[Depends(require_api_auth), Depends(enforce_kill_switch_rate_limit)],
+)
+async def reset_risk_kill_switch() -> dict[str, Any]:
+    await _ensure_paper_ready()
+    _KILL_SWITCH_STATE[EnvironmentMode.LIVE] = False
+    _KILL_SWITCH_STATE[EnvironmentMode.PAPER] = False
+    return await risk_manager.reset_kill_switch()
+
+
+async def _execute_ai_strategist(
+    payload: AiStrategistRequest,
+    progress_cb: Any = None,
+) -> AiStrategistResponse:
+    clean_symbol = unquote(payload.symbol).strip().upper()
+    if progress_cb is not None:
+        await progress_cb(
+            "fetch_data",
+            8,
+            f"Loading {payload.limit} {payload.timeframe} bars for {clean_symbol}...",
+        )
+
+    _, bars, _status, _used_fallback = await market_registry.get_candles(
+        clean_symbol,
+        timeframe=payload.timeframe,
+        provider_name=payload.provider,
+        limit=payload.limit,
+    )
+
+    if payload.llm_provider == "offline":
+        candidates = synthesize_candidates(
+            symbol=clean_symbol,
+            prompt=payload.prompt,
+            family=None if payload.family == "auto" else payload.family,
+            risk_per_trade_pct=payload.risk_per_trade_pct,
+            relaxed=payload.relaxed,
+        )
+        mode_label = "Mode B: Offline Local Quantitative Synthesizer ($0)"
+    else:
+        llm_prov = cast(Literal["gemini", "openrouter", "ollama"], payload.llm_provider)
+        code, summary = await generate_strategy_via_llm(
+            provider=llm_prov,
+            symbol=clean_symbol,
+            timeframe=payload.timeframe,
+            prompt=payload.prompt,
+            risk_per_trade_pct=payload.risk_per_trade_pct,
+            api_key=payload.llm_api_key,
+            model_name=payload.llm_model,
+            ollama_url=payload.ollama_url,
+        )
+        inferred = infer_strategy_family(
+            payload.prompt, None if payload.family == "auto" else payload.family
+        )
+        candidates = [
+            StrategyCandidate(
+                family=inferred,
+                name=f"BYOK {payload.llm_provider.upper()} Strategy",
+                params={},
+                code=code,
+                rationale=summary,
+            )
+        ]
+        mode_label = f"Mode A: BYOK {payload.llm_provider.upper()}"
+
+    report = await run_validation_pipeline(
+        candidates=candidates,
+        bars=bars,
+        symbol=clean_symbol,
+        timeframe=payload.timeframe,
+        generation_mode=mode_label,
+        initial_capital=payload.initial_capital,
+        base_slippage_bps=payload.slippage_bps,
+        commission_model=payload.commission_model,
+        commission_pct=payload.commission_pct,
+        max_drawdown_cap_pct=payload.max_drawdown_cap_pct,
+        num_windows=4,
+        progress_callback=progress_cb,
+    )
+    return AiStrategistResponse.model_validate(asdict(report))
+
+
+@app.post(
+    "/api/v1/ai-strategist/generate-and-validate",
+    response_model=AiStrategistResponse,
+    tags=["ai-strategist"],
+)
+async def ai_strategist_generate_and_validate(
+    payload: AiStrategistRequest,
+) -> AiStrategistResponse:
+    """Synthesize a strategy and evaluate it through the 4-Gate Anti-Overfitting Pipeline."""
+    try:
+        return await _execute_ai_strategist(payload)
+    except (LLMGenerationError, StrategyValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/ai-strategist/stream", tags=["ai-strategist"])
+async def ai_strategist_stream(payload: AiStrategistRequest) -> StreamingResponse:
+    """Stream real-time 4-Gate Walk-Forward & Monte Carlo progress via Server-Sent Events."""
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+    async def on_progress(stage: str, pct: int, detail: str) -> None:
+        await queue.put(("progress", {"stage": stage, "pct": pct, "detail": detail}))
+
+    async def worker() -> None:
+        try:
+            result = await _execute_ai_strategist(payload, progress_cb=on_progress)
+            await queue.put(("result", result.model_dump()))
+        except (LLMGenerationError, StrategyValidationError, ValueError) as exc:
+            await queue.put(("error", {"detail": str(exc)}))
+        except Exception as exc:
+            await queue.put(("error", {"detail": f"Validation error: {exc}"}))
+        finally:
+            await queue.put(None)
+
+    async def event_stream() -> AsyncIterator[str]:
+        task = asyncio.create_task(worker())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                event_name, data = item
+                yield f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

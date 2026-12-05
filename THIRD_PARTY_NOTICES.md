@@ -1,0 +1,37 @@
+# Third-Party Notices & Open-Source Attributions
+
+QuantLoom is clean-room open-source software built on top of open-source libraries. We gratefully acknowledge the authors and maintainers of the following components:
+
+## Frontend Dependencies
+
+| Component | License | Copyright / Author | Attribution & Compliance Notes |
+|---|---|---|---|
+| **TradingView Lightweight Charts** (`lightweight-charts`) | Apache License 2.0 | TradingView, Inc. | Used strictly with the required attribution notice enabled (`attributionLogo: true`) on all chart instances in compliance with Apache-2.0 NOTICE terms. |
+| **Monaco Editor** (`@monaco-editor/react`, `monaco-editor`) | MIT License | Microsoft Corporation & Suren Atoyan | Embedded Python strategy IDE editor. |
+| **Next.js** (`next`) | MIT License | Vercel, Inc. | App Router React framework. |
+| **React & React DOM** (`react`, `react-dom`) | MIT License | Meta Platforms, Inc. | UI rendering engine. |
+| **Tailwind CSS** (`tailwindcss`) | MIT License | Tailwind Labs, Inc. | Utility-first styling system. |
+| **Lucide React** (`lucide-react`) | ISC License | Lucide Contributors | Open-source vector iconography. |
+| **Google Fonts** (`Space Grotesk`, `Inter`, `JetBrains Mono`) | SIL OFL 1.1 | Google Fonts & Font Authors | Display, UI sans-serif, and tabular monospace typography. |
+
+## Backend Dependencies
+
+| Component | License | Attribution Notes |
+|---|---|---|
+| **FastAPI** (`fastapi`) | MIT License | Sebastián Ramírez (`tiangolo`) — async REST & WebSocket API framework. |
+| **Starlette** (`starlette`) | BSD-3-Clause | Encode OSS — ASGI toolkit powering FastAPI. |
+| **Uvicorn** (`uvicorn`) | BSD-3-Clause | Encode OSS — ASGI server. |
+| **Pydantic & Pydantic Settings** (`pydantic`, `pydantic-settings`) | MIT License | Pydantic Services Inc. — strict schema & environment validation. |
+| **SQLAlchemy** (`sqlalchemy`) | MIT License | Michael Bayer & SQLAlchemy Contributors — async ORM persistence. |
+| **aiosqlite** (`aiosqlite`) | MIT License | Amethyst Reese — async SQLite driver. |
+| **NumPy** (`numpy`) | BSD-3-Clause | NumPy Developers — numerical analytics. |
+| **Pandas** (`pandas`) | BSD-3-Clause | PyData Development Team — time-series tear-sheet analytics. |
+| **HTTPX** (`httpx`) | BSD-3-Clause | Encode OSS — async HTTP client. |
+| **websockets** (`websockets`) | BSD-3-Clause | Aymeric Augustin — async WebSocket client/server library. |
+| **cryptography** (`cryptography`) | Apache-2.0 / BSD-3-Clause | PyCA — Fernet symmetric encryption for BYOK vault. |
+| **PyOTP** (`pyotp`) | MIT License | Mark Percival & PyOTP Contributors — RFC 6238 TOTP generation. |
+| **Kotak Neo Python SDK** (`kotakneoapi` / `neo_api_client`) | MIT License | Kotak Neo API SDK integration using user-supplied BYOK credentials. |
+
+## Trademark Notice
+
+All product names, broker names, and exchange marks (including **Binance**, **Alpaca**, **Finnhub**, **Kotak Securities / Kotak Neo**, **TradingView**, **QuantConnect**, **Interactive Brokers**, **Zerodha Kite**, **NSE**, and **BSE**) are trademarks or registered trademarks of their respective owners. QuantLoom is an independent open-source project and is not affiliated with, endorsed by, or sponsored by any of these entities.

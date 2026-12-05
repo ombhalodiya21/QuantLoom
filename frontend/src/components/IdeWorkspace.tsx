@@ -1,0 +1,1534 @@
+'use client'
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  Activity,
+  BarChart3,
+  BookOpen,
+  BrainCircuit,
+  Clock,
+  Code2,
+  History,
+  Layers,
+  Terminal as TerminalIcon,
+} from 'lucide-react'
+import {
+  cancelPaperOrder,
+  deployPaperStrategy,
+  fetchHealth,
+  fetchMarketCandles,
+  fetchMarketProviders,
+  fetchPaperAccount,
+  fetchPaperStrategies,
+  fetchSystemTelemetry,
+  fetchWorkspace,
+  getQuotesWebSocketUrl,
+  getStrategyLogsWebSocketUrl,
+  pausePaperStrategy,
+  resetKillSwitch,
+  resetPaperAccount,
+  resetRiskKillSwitch,
+  resumePaperStrategy,
+  runBacktest,
+  stopPaperStrategy,
+  submitPaperOrder,
+  switchPaperBrokerMode,
+  triggerRiskKillSwitch,
+} from '@/lib/api'
+import type {
+  BacktestRunResponse,
+  CommissionModel,
+  EnvironmentMode,
+  ExecutionLogEntry,
+  ExecutionMarker,
+  LiveTick,
+  MarketProviderName,
+  MarketTimeframe,
+  OHLCVBar,
+  OrderBookSnapshot,
+  PaperAccountSnapshot,
+  PaperBrokerMode,
+  PaperCurrency,
+  PaperOrderCreateRequest,
+  PaperPosition,
+  PaperStrategyLogItem,
+  PaperStrategyRun,
+  PositionItem,
+  ProviderStatus,
+  SystemTelemetryResponse,
+} from '@/lib/types'
+import { AiStrategistPanel } from './ai-strategist/AiStrategistPanel'
+import { QuantLoomChart } from './chart/QuantLoomChart'
+import { CommandPalette } from './CommandPalette'
+import { BacktestControls } from './ide/BacktestControls'
+import { StrategyEditor } from './ide/StrategyEditor'
+import { TearSheetView } from './ide/TearSheetView'
+import { STRATEGY_TEMPLATES, type StrategyTemplateId } from './ide/templates'
+import { PanelErrorBoundary } from './PanelErrorBoundary'
+import {
+  PaperFillHistoryTable,
+  PaperOpenOrdersTable,
+  PaperPositionsTable,
+} from './paper/PaperLedgerTabs'
+import { QuickTradeTicket } from './paper/QuickTradeTicket'
+import { TelemetryStatusBar } from './TelemetryStatusBar'
+import { useTheme } from './ThemeProvider'
+import { TopNav } from './TopNav'
+import { ALL_WATCHLIST_SYMBOLS, WatchlistSidebar } from './WatchlistSidebar'
+
+function buildOfflineBars(symbol: string, timeframe: MarketTimeframe): OHLCVBar[] {
+  const stepSeconds: Record<MarketTimeframe, number> = {
+    '1m': 60,
+    '5m': 300,
+    '15m': 900,
+    '1h': 3600,
+    '1d': 86400,
+  }
+  const baseMap: Record<string, number> = {
+    BTCUSDT: 96420,
+    ETHUSDT: 3412.5,
+    SOLUSDT: 224.8,
+    NVDA: 142.85,
+    AAPL: 234.12,
+    SPY: 598.4,
+    '^NSEI': 24618.5,
+    'RELIANCE.NS': 1312.6,
+    'TCS.NS': 4188.25,
+    'EUR/USD': 1.0584,
+    'GBP/USD': 1.2742,
+    'USD/JPY': 150.28,
+  }
+  const base = baseMap[symbol] ?? 150
+  const step = stepSeconds[timeframe]
+  const now = Math.floor(Date.now() / (step * 1000)) * step
+  let px = base * 0.96
+  const bars: OHLCVBar[] = []
+  for (let i = 0; i < 90; i += 1) {
+    const open = px
+    const close = Math.max(0.01, open * (1 + Math.sin(i * 0.25) * 0.005 + 0.0005))
+    const high = Math.max(open, close) * 1.0035
+    const low = Math.min(open, close) * 0.9965
+    const decimals = base < 10 ? 4 : 2
+    bars.push({
+      timestamp: now - (89 - i) * step,
+      open: Number(open.toFixed(decimals)),
+      high: Number(high.toFixed(decimals)),
+      low: Number(low.toFixed(decimals)),
+      close: Number(close.toFixed(decimals)),
+      volume: Number((1000 + Math.abs(Math.sin(i)) * 800).toFixed(2)),
+    })
+    px = close
+  }
+  return bars
+}
+
+type SplitViewMode = 'split' | 'chart' | 'code' | 'tearsheet' | 'ai'
+type BottomDockTab = 'tearsheet' | 'positions' | 'open_orders' | 'fills' | 'logs' | 'orderbook'
+
+function readByokCredentials(brokerMode: PaperBrokerMode): { apiKey: string; apiSecret: string } {
+  if (typeof window === 'undefined') return { apiKey: '', apiSecret: '' }
+  try {
+    const raw = window.localStorage.getItem('quantloom_byok_brokers_v1')
+    if (!raw) return { apiKey: '', apiSecret: '' }
+    const parsed = JSON.parse(raw) as Record<string, { apiKey?: string; apiSecret?: string }>
+    if (brokerMode === 'binance_testnet') {
+      const cfg = parsed.binance_testnet ?? parsed.binance
+      return { apiKey: cfg?.apiKey ?? '', apiSecret: cfg?.apiSecret ?? '' }
+    }
+    if (brokerMode === 'alpaca_paper') {
+      const cfg = parsed.alpaca
+      return { apiKey: cfg?.apiKey ?? '', apiSecret: cfg?.apiSecret ?? '' }
+    }
+  } catch {
+    // Ignore storage parse error
+  }
+  return { apiKey: '', apiSecret: '' }
+}
+
+export function IdeWorkspace() {
+  const { theme } = useTheme()
+  const [environment, setEnvironment] = useState<EnvironmentMode>('backtest')
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [splitMode, setSplitMode] = useState<SplitViewMode>('split')
+  const [bottomTab, setBottomTab] = useState<BottomDockTab>('tearsheet')
+
+  const [screenerQuery, setScreenerQuery] = useState('')
+  const [activeSymbol, setActiveSymbol] = useState('BTCUSDT')
+  const [timeframe, setTimeframe] = useState<MarketTimeframe>('1h')
+  const [provider, setProvider] = useState<MarketProviderName>('auto')
+  const [bars, setBars] = useState<OHLCVBar[]>(() => buildOfflineBars('BTCUSDT', '1h'))
+  const [chartLoading, setChartLoading] = useState(false)
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
+  const [providers, setProviders] = useState<ProviderStatus[]>([])
+  const [markers, setMarkers] = useState<ExecutionMarker[]>([])
+
+  const [ticks, setTicks] = useState<Record<string, LiveTick>>({})
+  const [flashMap, setFlashMap] = useState<Record<string, 'up' | 'down'>>({})
+  const prevPricesRef = useRef<Record<string, number>>({})
+  const flashTimersRef = useRef<Record<string, number>>({})
+
+  const [orderBook, setOrderBook] = useState<OrderBookSnapshot | null>(null)
+  const [positions, setPositions] = useState<PositionItem[]>([])
+  const [logs, setLogs] = useState<ExecutionLogEntry[]>([])
+  const [activeTemplateId, setActiveTemplateId] = useState<StrategyTemplateId>('ema_crossover')
+  const [code, setCode] = useState(STRATEGY_TEMPLATES[0].code)
+
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
+  const [initialCapital, setInitialCapital] = useState(100000)
+  const [slippageBps, setSlippageBps] = useState(5)
+  const [commissionModel, setCommissionModel] = useState<CommissionModel>('binance_spot')
+  const [commissionPct, setCommissionPct] = useState(0.1)
+  const [backtestResult, setBacktestResult] = useState<BacktestRunResponse | null>(null)
+  const [backtestLoading, setBacktestLoading] = useState(false)
+  const [backtestError, setBacktestError] = useState<string | null>(null)
+
+  const [paperAccount, setPaperAccount] = useState<PaperAccountSnapshot | null>(null)
+  const [paperOrderBusy, setPaperOrderBusy] = useState(false)
+  const [paperStrategyBusy, setPaperStrategyBusy] = useState(false)
+  const [paperFeedback, setPaperFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null
+  )
+  const [activeStrategyRun, setActiveStrategyRun] = useState<PaperStrategyRun | null>(null)
+
+  const [engineOnline, setEngineOnline] = useState<boolean | null>(null)
+  const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting')
+  const [killSwitchEngaged, setKillSwitchEngaged] = useState(false)
+  const [killSwitchBusy, setKillSwitchBusy] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [wsLatencyMs, setWsLatencyMs] = useState<number | null>(null)
+  const [telemetry, setTelemetry] = useState<SystemTelemetryResponse | null>(null)
+  const [refreshingIp, setRefreshingIp] = useState(false)
+  const [chartSplitPct, setChartSplitPct] = useState(50)
+  const [dockHeightPx, setDockHeightPx] = useState(240)
+  const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  const workspaceMainRef = useRef<HTMLDivElement | null>(null)
+
+  const handleRefreshTelemetry = useCallback((forceRefreshIp = false) => {
+    if (forceRefreshIp) setRefreshingIp(true)
+    fetchSystemTelemetry(forceRefreshIp)
+      .then((res) => setTelemetry(res))
+      .catch(() => {
+        // Offline / telemetry fallback
+      })
+      .finally(() => {
+        if (forceRefreshIp) setRefreshingIp(false)
+      })
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    try {
+      const saved = window.localStorage.getItem('quantloom_layout_v1')
+      if (saved) {
+        const parsed = JSON.parse(saved) as { chartSplitPct?: number; dockHeightPx?: number }
+        if (
+          typeof parsed.chartSplitPct === 'number' &&
+          parsed.chartSplitPct >= 25 &&
+          parsed.chartSplitPct <= 75
+        ) {
+          setChartSplitPct(parsed.chartSplitPct)
+        }
+        if (
+          typeof parsed.dockHeightPx === 'number' &&
+          parsed.dockHeightPx >= 150 &&
+          parsed.dockHeightPx <= 460
+        ) {
+          setDockHeightPx(parsed.dockHeightPx)
+        }
+      }
+    } catch {
+      // Ignore layout storage error
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    try {
+      window.localStorage.setItem(
+        'quantloom_layout_v1',
+        JSON.stringify({ chartSplitPct, dockHeightPx }),
+      )
+    } catch {
+      // Ignore storage quota error
+    }
+  }, [chartSplitPct, dockHeightPx])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setCommandPaletteOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const startVerticalResize = useCallback((event: React.MouseEvent) => {
+    event.preventDefault()
+    const onMove = (moveEvt: MouseEvent) => {
+      const rect = splitContainerRef.current?.getBoundingClientRect()
+      if (!rect || rect.width <= 0) return
+      const nextPct = ((moveEvt.clientX - rect.left) / rect.width) * 100
+      setChartSplitPct(Math.max(25, Math.min(75, Math.round(nextPct))))
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }, [])
+
+  const startDockResize = useCallback((event: React.MouseEvent) => {
+    event.preventDefault()
+    const onMove = (moveEvt: MouseEvent) => {
+      const rect = workspaceMainRef.current?.getBoundingClientRect()
+      if (!rect || rect.height <= 0) return
+      const nextHeight = rect.bottom - moveEvt.clientY
+      setDockHeightPx(Math.max(150, Math.min(460, Math.round(nextHeight))))
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }, [])
+
+  useEffect(() => {
+    handleRefreshTelemetry(false)
+    const timer = window.setInterval(() => {
+      handleRefreshTelemetry(false)
+    }, 30000)
+    return () => window.clearInterval(timer)
+  }, [handleRefreshTelemetry])
+
+  useEffect(() => {
+    let active = true
+    fetchHealth()
+      .then((res) => {
+        if (active) setEngineOnline(res.status === 'ok')
+      })
+      .catch(() => {
+        if (active) setEngineOnline(false)
+      })
+    fetchMarketProviders()
+      .then((list) => {
+        if (active) setProviders(list)
+      })
+      .catch(() => {
+        // Offline fallback
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // Fetch OHLCV bars from unified market data endpoint
+  useEffect(() => {
+    let active = true
+    Promise.resolve().then(() => {
+      if (active) setChartLoading(true)
+    })
+
+    fetchMarketCandles(activeSymbol, timeframe, provider)
+      .then((res) => {
+        if (!active) return
+        setBars(res.bars.length > 0 ? res.bars : buildOfflineBars(activeSymbol, timeframe))
+        setProviderStatus(res.provider_status)
+        setMarkers([])
+      })
+      .catch(() => {
+        if (!active) return
+        setBars(buildOfflineBars(activeSymbol, timeframe))
+      })
+      .finally(() => {
+        if (active) setChartLoading(false)
+      })
+
+    fetchWorkspace(environment, activeSymbol)
+      .then((snapshot) => {
+        if (!active) return
+        setOrderBook(snapshot.order_book)
+        setPositions(snapshot.positions)
+        setLogs(snapshot.logs)
+        setKillSwitchEngaged(snapshot.kill_switch_engaged)
+      })
+      .catch(() => {
+        if (!active) return
+        setLogs((prev) => [
+          ...prev.slice(-10),
+          {
+            id: `local-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            level: 'INFO',
+            environment,
+            message: `Local chart active for ${activeSymbol} (${timeframe}).`,
+          },
+        ])
+      })
+
+    return () => {
+      active = false
+    }
+  }, [activeSymbol, timeframe, provider, environment])
+
+  const refreshPaperState = useCallback(async () => {
+    try {
+      const [acct, runs] = await Promise.all([fetchPaperAccount(), fetchPaperStrategies()])
+      setPaperAccount(acct)
+      if (runs.length > 0) {
+        setActiveStrategyRun(runs[0])
+      }
+    } catch {
+      // Backend offline
+    }
+  }, [])
+
+  useEffect(() => {
+    if (environment !== 'paper') return
+    void refreshPaperState()
+  }, [environment, refreshPaperState])
+
+  useEffect(() => {
+    if (environment !== 'paper') return
+    const hasPending =
+      (paperAccount?.open_orders.length ?? 0) > 0 || activeStrategyRun?.status === 'RUNNING'
+    if (!hasPending) return
+
+    const timer = window.setInterval(() => {
+      void refreshPaperState()
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [environment, paperAccount?.open_orders.length, activeStrategyRun?.status, refreshPaperState])
+
+  // Real-time strategy execution logs over WS /ws/logs/{run_id} with backoff reconnect
+  useEffect(() => {
+    const runId = activeStrategyRun?.run_id
+    const status = activeStrategyRun?.status
+    if (!runId || (status !== 'RUNNING' && status !== 'PAUSED')) return
+
+    let closedByUser = false
+    let socket: WebSocket | null = null
+    let reconnectTimer: number | null = null
+    let heartbeatTimer: number | null = null
+    let backoffMs = 1000
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
+    }
+
+    const teardown = () => {
+      clearTimers()
+      if (!socket) return
+      socket.onopen = null
+      socket.onmessage = null
+      socket.onerror = null
+      socket.onclose = null
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close()
+      }
+      socket = null
+    }
+
+    const connectLogs = () => {
+      if (closedByUser) return
+      teardown()
+      let ws: WebSocket
+      try {
+        ws = new WebSocket(getStrategyLogsWebSocketUrl(runId))
+      } catch {
+        const delay = backoffMs
+        backoffMs = Math.min(backoffMs * 2, 10000)
+        reconnectTimer = window.setTimeout(connectLogs, delay)
+        return
+      }
+      socket = ws
+
+      ws.onopen = () => {
+        if (closedByUser || socket !== ws) return
+        backoffMs = 1000
+        heartbeatTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ action: 'ping' }))
+          }
+        }, 20000)
+      }
+
+      ws.onmessage = (event) => {
+        if (closedByUser || socket !== ws) return
+        try {
+          const msg = JSON.parse(String(event.data)) as PaperStrategyLogItem
+          setLogs((prev) => {
+            if (prev.some((item) => item.id === msg.id)) return prev
+            return [
+              {
+                id: msg.id,
+                timestamp: msg.timestamp,
+                level: msg.level,
+                environment: 'paper',
+                message: `[${runId}] ${msg.message}`,
+              },
+              ...prev.slice(0, 120),
+            ]
+          })
+          if (msg.level === 'SIGNAL') {
+            void refreshPaperState()
+          }
+        } catch {
+          // Ignore malformed log frame
+        }
+      }
+
+      ws.onclose = () => {
+        if (closedByUser || socket !== ws) return
+        clearTimers()
+        const delay = backoffMs
+        backoffMs = Math.min(backoffMs * 2, 10000)
+        reconnectTimer = window.setTimeout(connectLogs, delay)
+      }
+    }
+
+    connectLogs()
+    return () => {
+      closedByUser = true
+      teardown()
+    }
+  }, [activeStrategyRun?.run_id, activeStrategyRun?.status, refreshPaperState])
+
+  // Multiplexed WS /ws/quotes subscription with single-socket guard, heartbeat & auto-reconnect
+  useEffect(() => {
+    let closedByUser = false
+    let activeSocket: WebSocket | null = null
+    let reconnectTimer: number | null = null
+    let heartbeatTimer: number | null = null
+    let backoffMs = 1000
+    const flashTimers = flashTimersRef.current
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+    }
+
+    const clearHeartbeatTimer = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
+    }
+
+    const scheduleReconnect = () => {
+      if (closedByUser || reconnectTimer !== null) return
+      setWsStatus('reconnecting')
+      const delay = backoffMs
+      backoffMs = Math.min(backoffMs * 2, 10000)
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null
+        connect()
+      }, delay)
+    }
+
+    const teardownSocket = () => {
+      clearHeartbeatTimer()
+      if (!activeSocket) return
+      activeSocket.onopen = null
+      activeSocket.onmessage = null
+      activeSocket.onerror = null
+      activeSocket.onclose = null
+      if (
+        activeSocket.readyState === WebSocket.OPEN
+        || activeSocket.readyState === WebSocket.CONNECTING
+      ) {
+        activeSocket.close()
+      }
+      activeSocket = null
+    }
+
+    const connect = () => {
+      if (closedByUser) return
+      if (
+        activeSocket
+        && (activeSocket.readyState === WebSocket.OPEN
+          || activeSocket.readyState === WebSocket.CONNECTING)
+      ) {
+        return
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setWsStatus('reconnecting')
+        scheduleReconnect()
+        return
+      }
+
+      teardownSocket()
+      let ws: WebSocket
+      try {
+        ws = new WebSocket(getQuotesWebSocketUrl(ALL_WATCHLIST_SYMBOLS))
+      } catch {
+        scheduleReconnect()
+        return
+      }
+      activeSocket = ws
+
+      ws.onopen = () => {
+        if (closedByUser || activeSocket !== ws) return
+        backoffMs = 1000
+        clearReconnectTimer()
+        clearHeartbeatTimer()
+        setWsStatus('connected')
+        setEngineOnline(true)
+        ws.send(JSON.stringify({ action: 'ping', ts: Date.now() }))
+        heartbeatTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ action: 'ping', ts: Date.now() }))
+          }
+        }, 20000)
+      }
+
+      ws.onmessage = (event) => {
+        if (closedByUser || activeSocket !== ws) return
+        try {
+          const payload = JSON.parse(String(event.data)) as Partial<LiveTick> & {
+            type?: string
+            ts?: number
+          }
+          if (payload.type === 'pong' && typeof payload.ts === 'number') {
+            setWsLatencyMs(Math.max(1, Date.now() - payload.ts))
+            return
+          }
+          const tick = payload as LiveTick
+          if (!tick?.symbol || typeof tick.price !== 'number') return
+
+          const prev = prevPricesRef.current[tick.symbol]
+          prevPricesRef.current[tick.symbol] = tick.price
+          if (prev !== undefined && tick.price !== prev) {
+            const direction: 'up' | 'down' = tick.price > prev ? 'up' : 'down'
+            setFlashMap((current) => ({ ...current, [tick.symbol]: direction }))
+            if (flashTimers[tick.symbol]) {
+              window.clearTimeout(flashTimers[tick.symbol])
+            }
+            flashTimers[tick.symbol] = window.setTimeout(() => {
+              setFlashMap((current) => {
+                const next = { ...current }
+                delete next[tick.symbol]
+                return next
+              })
+            }, 550)
+          }
+
+          setTicks((current) => ({ ...current, [tick.symbol]: tick }))
+        } catch {
+          // Ignore malformed frame
+        }
+      }
+
+      ws.onerror = () => {
+        if (closedByUser || activeSocket !== ws) return
+        setWsStatus('reconnecting')
+      }
+
+      ws.onclose = () => {
+        if (activeSocket === ws) {
+          activeSocket = null
+        }
+        if (!closedByUser) {
+          scheduleReconnect()
+        }
+      }
+    }
+
+    const handleOffline = () => {
+      if (closedByUser) return
+      setWsStatus('reconnecting')
+      teardownSocket()
+    }
+
+    const handleOnline = () => {
+      if (closedByUser) return
+      backoffMs = 1000
+      clearReconnectTimer()
+      connect()
+    }
+
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
+    connect()
+
+    return () => {
+      closedByUser = true
+      clearReconnectTimer()
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', handleOnline)
+      for (const timerId of Object.values(flashTimers)) {
+        window.clearTimeout(timerId)
+      }
+      teardownSocket()
+    }
+  }, [])
+
+  const handleKillSwitch = useCallback(async () => {
+    setKillSwitchBusy(true)
+    try {
+      let halted = false
+      let ts = new Date().toISOString()
+      let msg = ''
+      if (killSwitchEngaged) {
+        const [envRes, riskRes] = await Promise.all([
+          resetKillSwitch(environment),
+          resetRiskKillSwitch(),
+        ])
+        halted = envRes.halted || riskRes.halted
+        ts = riskRes.timestamp || envRes.timestamp
+        msg = riskRes.message
+      } else {
+        const riskRes = await triggerRiskKillSwitch({
+          reason: `Operator kill switch triggered from IDE (${environment.toUpperCase()})`,
+          flatten_positions: false,
+          confirm_flatten: false,
+          environment,
+        })
+        halted = riskRes.halted
+        ts = riskRes.timestamp
+        msg = `${riskRes.message} (cancelled=${riskRes.cancelled_orders}, audit=#${riskRes.audit_log_id})`
+      }
+      setKillSwitchEngaged(halted)
+      if (halted) setPositions([])
+      if (environment === 'paper') {
+        await refreshPaperState()
+      }
+      setLogs((prev) => [
+        {
+          id: `ks-${Date.now()}`,
+          timestamp: ts,
+          level: halted ? 'WARN' : 'INFO',
+          environment,
+          message: msg,
+        },
+        ...prev,
+      ])
+    } catch {
+      const next = !killSwitchEngaged
+      setKillSwitchEngaged(next)
+      if (next) setPositions([])
+      setLogs((prev) => [
+        {
+          id: `ks-local-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          level: next ? 'WARN' : 'INFO',
+          environment,
+          message: next
+            ? `Kill switch engaged locally for ${environment.toUpperCase()}.`
+            : `Execution re-armed for ${environment.toUpperCase()}.`,
+        },
+        ...prev,
+      ])
+    } finally {
+      setKillSwitchBusy(false)
+    }
+  }, [environment, killSwitchEngaged, refreshPaperState])
+
+  const handleEnvironmentSwitch = (nextEnv: EnvironmentMode) => {
+    setEnvironment(nextEnv)
+    if (nextEnv === 'paper') {
+      setBottomTab('positions')
+    } else if (nextEnv === 'backtest') {
+      setBottomTab('tearsheet')
+    }
+  }
+
+  const handlePaperSubmitOrder = useCallback(
+    async (payload: PaperOrderCreateRequest) => {
+      setPaperOrderBusy(true)
+      setPaperFeedback(null)
+      try {
+        const mode = payload.broker_mode ?? paperAccount?.broker_mode ?? 'quantloom_local'
+        const creds = readByokCredentials(mode)
+        const created = await submitPaperOrder({
+          ...payload,
+          broker_mode: mode,
+          api_key: creds.apiKey,
+          api_secret: creds.apiSecret,
+        })
+        setPaperFeedback({
+          kind: 'ok',
+          text: `${created.side} ${created.qty} ${created.symbol} [${created.status}] ${created.reason ?? ''}`,
+        })
+        await refreshPaperState()
+      } catch (err) {
+        setPaperFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Failed to submit paper order.',
+        })
+      } finally {
+        setPaperOrderBusy(false)
+      }
+    },
+    [paperAccount?.broker_mode, refreshPaperState]
+  )
+
+  const handlePaperCancelOrder = useCallback(
+    async (orderId: string) => {
+      setPaperFeedback(null)
+      try {
+        const mode = paperAccount?.broker_mode ?? 'quantloom_local'
+        const creds = readByokCredentials(mode)
+        await cancelPaperOrder(orderId, creds.apiKey, creds.apiSecret)
+        setPaperFeedback({ kind: 'ok', text: `Cancelled order ${orderId.slice(0, 8)}.` })
+        await refreshPaperState()
+      } catch (err) {
+        setPaperFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Cancel failed.',
+        })
+      }
+    },
+    [paperAccount?.broker_mode, refreshPaperState]
+  )
+
+  const handlePaperClosePosition = useCallback(
+    async (pos: PaperPosition) => {
+      await handlePaperSubmitOrder({
+        symbol: pos.symbol,
+        side: pos.side === 'LONG' ? 'SELL' : 'BUY',
+        order_type: 'MARKET',
+        qty: pos.qty,
+        broker_mode: paperAccount?.broker_mode ?? 'quantloom_local',
+      })
+    },
+    [handlePaperSubmitOrder, paperAccount?.broker_mode]
+  )
+
+  const handleSwitchBrokerMode = useCallback(
+    async (mode: PaperBrokerMode, currency?: PaperCurrency) => {
+      setPaperFeedback(null)
+      try {
+        const updated = await switchPaperBrokerMode(mode, currency)
+        setPaperAccount(updated)
+      } catch (err) {
+        setPaperFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Failed to switch broker venue.',
+        })
+      }
+    },
+    []
+  )
+
+  const handleResetPaperAccount = useCallback(
+    async (currency: PaperCurrency, brokerMode: PaperBrokerMode) => {
+      setPaperFeedback(null)
+      try {
+        const updated = await resetPaperAccount({
+          initial_cash: currency === 'INR' ? 1000000 : 100000,
+          currency,
+          broker_mode: brokerMode,
+          slippage_bps: 5,
+        })
+        setPaperAccount(updated)
+        setPaperFeedback({
+          kind: 'ok',
+          text: `Paper account reset (${currency} ${updated.initial_cash.toLocaleString()}).`,
+        })
+      } catch (err) {
+        setPaperFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Account reset failed.',
+        })
+      }
+    },
+    []
+  )
+
+  const deployPaperWithCode = useCallback(
+    async (strategySource: string) => {
+      setPaperStrategyBusy(true)
+      setPaperFeedback(null)
+      try {
+        const mode = paperAccount?.broker_mode ?? 'quantloom_local'
+        const creds = readByokCredentials(mode)
+        const run = await deployPaperStrategy({
+          symbol: activeSymbol,
+          timeframe,
+          broker_mode: mode,
+          code: strategySource,
+          api_key: creds.apiKey,
+          api_secret: creds.apiSecret,
+        })
+        setActiveStrategyRun(run)
+        setEnvironment('paper')
+        setBottomTab('logs')
+        setPaperFeedback({
+          kind: 'ok',
+          text: `Deployed ${run.run_id} on ${run.symbol} (${run.timeframe}).`,
+        })
+      } catch (err) {
+        setPaperFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Strategy deployment failed.',
+        })
+      } finally {
+        setPaperStrategyBusy(false)
+      }
+    },
+    [activeSymbol, paperAccount?.broker_mode, timeframe],
+  )
+
+  const handleDeployPaperStrategy = useCallback(async () => {
+    await deployPaperWithCode(code)
+  }, [code, deployPaperWithCode])
+
+  const handlePauseStrategy = useCallback(async (runId: string) => {
+    try {
+      const updated = await pausePaperStrategy(runId)
+      setActiveStrategyRun(updated)
+    } catch (err) {
+      setPaperFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to pause strategy.',
+      })
+    }
+  }, [])
+
+  const handleResumeStrategy = useCallback(async (runId: string) => {
+    try {
+      const updated = await resumePaperStrategy(runId)
+      setActiveStrategyRun(updated)
+    } catch (err) {
+      setPaperFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to resume strategy.',
+      })
+    }
+  }, [])
+
+  const handleStopStrategy = useCallback(async (runId: string) => {
+    try {
+      const updated = await stopPaperStrategy(runId)
+      setActiveStrategyRun(updated)
+    } catch (err) {
+      setPaperFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to stop strategy.',
+      })
+    }
+  }, [])
+
+  const handleSelectTemplate = (templateId: StrategyTemplateId) => {
+    const selected = STRATEGY_TEMPLATES.find((tpl) => tpl.id === templateId)
+    if (!selected) return
+    setActiveTemplateId(selected.id)
+    setCode(selected.code)
+  }
+
+  const runBacktestWithCode = useCallback(
+    async (strategySource: string) => {
+      if (killSwitchEngaged) {
+        const msg = `Execution blocked: Emergency Kill Switch engaged (${environment.toUpperCase()}).`
+        setBacktestError(msg)
+        setBottomTab('tearsheet')
+        setLogs((prev) => [
+          {
+            id: `bt-blocked-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            level: 'WARN',
+            environment,
+            message: msg,
+          },
+          ...prev,
+        ])
+        return
+      }
+
+      setBacktestLoading(true)
+      setBacktestError(null)
+      setBottomTab('tearsheet')
+
+      try {
+        const result = await runBacktest({
+          symbol: activeSymbol,
+          timeframe,
+          provider,
+          start_date: startDate || null,
+          end_date: endDate || null,
+          initial_capital: initialCapital,
+          slippage_bps: slippageBps,
+          commission_model: commissionModel,
+          commission_pct: commissionPct,
+          limit: 250,
+          code: strategySource,
+        })
+
+        setBacktestResult(result)
+        if (result.bars.length > 0) {
+          setBars(result.bars)
+        }
+        setMarkers(
+          result.fills.map((fill) => ({
+            time: fill.timestamp,
+            side: fill.side === 'BUY' ? 'buy' : 'sell',
+            text: `${fill.side} ${fill.qty.toFixed(2)}`,
+          })),
+        )
+
+        const nowIso = new Date().toISOString()
+        const strategyLogEntries: ExecutionLogEntry[] = result.logs
+          .slice(-12)
+          .reverse()
+          .map((line, idx) => ({
+            id: `bt-strat-${Date.now()}-${idx}`,
+            timestamp: nowIso,
+            level: 'INFO',
+            environment,
+            message: line,
+          }))
+
+        setLogs((prev) => [
+          {
+            id: `bt-summary-${Date.now()}`,
+            timestamp: nowIso,
+            level: 'SIGNAL',
+            environment,
+            message: `Backtest ${result.symbol} (${result.timeframe}): Return ${result.metrics.total_return_pct >= 0 ? '+' : ''}${result.metrics.total_return_pct.toFixed(2)}%, Sharpe ${result.metrics.sharpe_ratio.toFixed(2)}, MaxDD -${result.metrics.max_drawdown_pct.toFixed(2)}%, Fills ${result.metrics.total_fills}`,
+          },
+          ...strategyLogEntries,
+          ...prev,
+        ])
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Backtest execution failed.'
+        setBacktestError(msg)
+        setLogs((prev) => [
+          {
+            id: `bt-err-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            level: 'WARN',
+            environment,
+            message: `Backtest rejected: ${msg}`,
+          },
+          ...prev,
+        ])
+      } finally {
+        setBacktestLoading(false)
+      }
+    },
+    [
+      activeSymbol,
+      commissionModel,
+      commissionPct,
+      endDate,
+      environment,
+      initialCapital,
+      killSwitchEngaged,
+      provider,
+      slippageBps,
+      startDate,
+      timeframe,
+    ],
+  )
+
+  const handleRunBacktest = useCallback(() => {
+    void runBacktestWithCode(code)
+  }, [code, runBacktestWithCode])
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[var(--ql-bg)] text-[var(--ql-text)]">
+      <TopNav
+        environment={environment}
+        onEnvironmentChange={handleEnvironmentSwitch}
+        killSwitchEngaged={killSwitchEngaged}
+        onKillSwitchToggle={handleKillSwitch}
+        killSwitchBusy={killSwitchBusy}
+        engineOnline={engineOnline}
+        wsStatus={wsStatus}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+      />
+
+      <div className="flex min-h-0 flex-1">
+        <WatchlistSidebar
+          open={sidebarOpen}
+          onToggleOpen={() => setSidebarOpen((prev) => !prev)}
+          query={screenerQuery}
+          onQueryChange={setScreenerQuery}
+          activeSymbol={activeSymbol}
+          onSelectSymbol={setActiveSymbol}
+          ticks={ticks}
+          flashMap={flashMap}
+          providers={providers}
+        />
+
+        <div ref={workspaceMainRef} className="flex min-w-0 flex-1 flex-col">
+          {/* Split Pane Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ql-border)] bg-[var(--ql-surface)] px-3 py-1.5">
+            <div className="inline-flex items-center gap-1 rounded-md border border-[var(--ql-border)] bg-[var(--ql-bg)] p-0.5 text-xs">
+              {(
+                [
+                  { id: 'split', label: 'Split Pane', icon: Layers },
+                  { id: 'chart', label: 'Chart', icon: Activity },
+                  { id: 'code', label: 'Monaco IDE', icon: Code2 },
+                  { id: 'tearsheet', label: 'Tear Sheet', icon: BarChart3 },
+                  { id: 'ai', label: 'AI Strategist', icon: BrainCircuit },
+                ] as const
+              ).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSplitMode(id)}
+                  className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
+                    splitMode === id
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-[var(--ql-muted)] hover:text-[var(--ql-text)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {killSwitchEngaged && (
+                <span className="rounded border border-[#D97706]/50 bg-[#D97706]/15 px-2 py-1 font-mono text-[11px] font-semibold text-[#D97706]">
+                  HALTED
+                </span>
+              )}
+              {backtestResult && (
+                <span className="hidden font-mono text-[11px] text-[var(--ql-muted)] md:inline">
+                  Sharpe{' '}
+                  <strong className="text-[#06B6D4]">
+                    {backtestResult.metrics.sharpe_ratio.toFixed(2)}
+                  </strong>{' '}
+                  • Return{' '}
+                  <strong
+                    className={
+                      backtestResult.metrics.total_return_pct >= 0
+                        ? 'text-[#06B6D4]'
+                        : 'text-[#D97706]'
+                    }
+                  >
+                    {backtestResult.metrics.total_return_pct >= 0 ? '+' : ''}
+                    {backtestResult.metrics.total_return_pct.toFixed(2)}%
+                  </strong>
+                </span>
+              )}
+            </div>
+          </div>
+
+          <BacktestControls
+            symbol={activeSymbol}
+            symbols={ALL_WATCHLIST_SYMBOLS}
+            timeframe={timeframe}
+            startDate={startDate}
+            endDate={endDate}
+            initialCapital={initialCapital}
+            slippageBps={slippageBps}
+            commissionModel={commissionModel}
+            commissionPct={commissionPct}
+            running={backtestLoading}
+            disabled={killSwitchEngaged}
+            onSymbolChange={setActiveSymbol}
+            onTimeframeChange={setTimeframe}
+            onStartDateChange={setStartDate}
+            onEndDateChange={setEndDate}
+            onInitialCapitalChange={setInitialCapital}
+            onSlippageBpsChange={setSlippageBps}
+            onCommissionModelChange={setCommissionModel}
+            onCommissionPctChange={setCommissionPct}
+            onRunBacktest={handleRunBacktest}
+          />
+
+          {/* Center Chart + Monaco Editor / Full Tear Sheet + Optional Quick-Trade Ticket */}
+          <div className="flex min-h-0 flex-1">
+            <div className="flex min-w-0 flex-1 flex-col">
+              {splitMode === 'ai' ? (
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  <PanelErrorBoundary panelName="AI Strategist">
+                    <AiStrategistPanel
+                      symbol={activeSymbol}
+                      timeframe={timeframe}
+                      provider={provider}
+                      initialCapital={initialCapital}
+                      slippageBps={slippageBps}
+                      commissionModel={commissionModel}
+                      commissionPct={commissionPct}
+                      killSwitchEngaged={killSwitchEngaged}
+                      onLoadIntoIde={(generatedCode) => {
+                        setCode(generatedCode)
+                        setSplitMode('split')
+                      }}
+                      onRunFullBacktest={(generatedCode) => {
+                        setCode(generatedCode)
+                        setSplitMode('tearsheet')
+                        void runBacktestWithCode(generatedCode)
+                      }}
+                      onDeployPaper={(generatedCode) => {
+                        setCode(generatedCode)
+                        void deployPaperWithCode(generatedCode)
+                      }}
+                    />
+                  </PanelErrorBoundary>
+                </div>
+              ) : splitMode === 'tearsheet' ? (
+                <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                  <PanelErrorBoundary panelName="Quant Tear Sheet">
+                    <TearSheetView
+                      result={backtestResult}
+                      loading={backtestLoading}
+                      error={backtestError}
+                    />
+                  </PanelErrorBoundary>
+                </div>
+              ) : (
+                <div
+                  ref={splitContainerRef}
+                  className="flex min-h-0 flex-1 flex-col divide-y divide-[var(--ql-border)] lg:flex-row lg:divide-y-0"
+                >
+                  {splitMode !== 'code' && (
+                    <section
+                      style={
+                        splitMode === 'split'
+                          ? { flexBasis: `${chartSplitPct}%`, flexGrow: 0, flexShrink: 0 }
+                          : { flex: 1 }
+                      }
+                      className="min-h-[260px] min-w-0 flex-1 lg:flex-none"
+                    >
+                      <PanelErrorBoundary panelName="Market Chart">
+                        <QuantLoomChart
+                          symbol={activeSymbol}
+                          bars={bars}
+                          timeframe={timeframe}
+                          onTimeframeChange={setTimeframe}
+                          provider={provider}
+                          onProviderChange={setProvider}
+                          providerStatus={providerStatus}
+                          latestTick={ticks[activeSymbol] ?? null}
+                          markers={markers}
+                          loading={chartLoading}
+                        />
+                      </PanelErrorBoundary>
+                    </section>
+                  )}
+
+                  {splitMode === 'split' && (
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label="Resize chart and editor panes"
+                      onMouseDown={startVerticalResize}
+                      title="Drag to resize Chart & Monaco Editor"
+                      className="hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-[var(--ql-border)]/70 transition hover:bg-[#2563EB] lg:flex"
+                    >
+                      <span className="h-8 w-0.5 rounded-full bg-[var(--ql-muted)]/60" />
+                    </div>
+                  )}
+
+                  {splitMode !== 'chart' && (
+                    <section className="flex min-h-[260px] min-w-0 flex-1 flex-col bg-[var(--ql-bg)]">
+                      <PanelErrorBoundary panelName="Monaco Strategy IDE">
+                        <StrategyEditor
+                          code={code}
+                          theme={theme}
+                          activeTemplateId={activeTemplateId}
+                          onChangeCode={setCode}
+                          onSelectTemplate={handleSelectTemplate}
+                        />
+                      </PanelErrorBoundary>
+                    </section>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {environment === 'paper' && (
+              <div className="w-80 shrink-0 border-l border-[var(--ql-border)]">
+                <PanelErrorBoundary panelName="Paper Quick-Trade Ticket">
+                  <QuickTradeTicket
+                    symbol={activeSymbol}
+                    latestTick={ticks[activeSymbol] ?? null}
+                    account={paperAccount}
+                    activeStrategyRun={activeStrategyRun}
+                    ticks={ticks}
+                    disabled={killSwitchEngaged}
+                    orderBusy={paperOrderBusy}
+                    strategyBusy={paperStrategyBusy}
+                    feedback={paperFeedback}
+                    onSubmitOrder={handlePaperSubmitOrder}
+                    onSwitchBrokerMode={handleSwitchBrokerMode}
+                    onResetAccount={handleResetPaperAccount}
+                    onDeployStrategy={handleDeployPaperStrategy}
+                    onPauseStrategy={handlePauseStrategy}
+                    onResumeStrategy={handleResumeStrategy}
+                    onStopStrategy={handleStopStrategy}
+                  />
+                </PanelErrorBoundary>
+              </div>
+            )}
+          </div>
+
+          {/* Drag handle for resizing Bottom Dock */}
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize bottom dock height"
+            onMouseDown={startDockResize}
+            title="Drag to resize bottom workspace dock"
+            className="flex h-1.5 shrink-0 cursor-row-resize items-center justify-center border-t border-[var(--ql-border)] bg-[var(--ql-surface)] transition hover:bg-[#2563EB]/40"
+          >
+            <span className="h-0.5 w-10 rounded-full bg-[var(--ql-border)]" />
+          </div>
+
+          {/* Bottom Dock: Positions | Open Orders | Trade History | Tear Sheet | Logs | Order Book */}
+          <section
+            style={{ height: `${dockHeightPx}px` }}
+            className="flex shrink-0 flex-col bg-[var(--ql-surface)]"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--ql-border)] px-3 py-1.5">
+              <div className="flex flex-wrap items-center gap-1 text-xs">
+                {(
+                  [
+                    {
+                      id: 'positions',
+                      label: `Positions (${
+                        environment === 'paper'
+                          ? (paperAccount?.positions.length ?? 0)
+                          : positions.length
+                      })`,
+                      icon: Activity,
+                    },
+                    {
+                      id: 'open_orders',
+                      label: `Open Orders (${paperAccount?.open_orders.length ?? 0})`,
+                      icon: Clock,
+                    },
+                    {
+                      id: 'fills',
+                      label: `Trade History (${paperAccount?.fills.length ?? 0})`,
+                      icon: History,
+                    },
+                    { id: 'tearsheet', label: 'Tear Sheet', icon: BarChart3 },
+                    { id: 'logs', label: 'Execution Logs', icon: TerminalIcon },
+                    { id: 'orderbook', label: 'Order Book', icon: BookOpen },
+                  ] as const
+                ).map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setBottomTab(id)}
+                    className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
+                      bottomTab === id
+                        ? 'bg-[var(--ql-bg)] text-[#06B6D4] ring-1 ring-[var(--ql-border)]'
+                        : 'text-[var(--ql-muted)] hover:text-[var(--ql-text)]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+              <span className="font-mono text-[11px] uppercase text-[var(--ql-muted)]">
+                ENV: {environment}
+              </span>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto p-3 font-mono text-xs">
+              {bottomTab === 'open_orders' && (
+                <PaperOpenOrdersTable
+                  account={paperAccount}
+                  onCancelOrder={handlePaperCancelOrder}
+                />
+              )}
+              {bottomTab === 'fills' && <PaperFillHistoryTable account={paperAccount} />}
+              {bottomTab === 'tearsheet' && (
+                <TearSheetView
+                  result={backtestResult}
+                  loading={backtestLoading}
+                  error={backtestError}
+                  compact
+                />
+              )}
+              {bottomTab === 'logs' &&
+                (logs.length === 0 ? (
+                  <div className="flex flex-col items-start gap-2 rounded-lg border border-dashed border-[var(--ql-border)] bg-[var(--ql-bg)] p-4">
+                    <p className="font-sans text-xs text-[var(--ql-muted)]">
+                      No execution or strategy log events yet for {activeSymbol}.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRunBacktest}
+                      className="rounded border border-[var(--ql-border)] bg-[var(--ql-surface)] px-2.5 py-1 font-sans text-[11px] font-medium text-[var(--ql-accent-text)] transition hover:border-[#06B6D4]/50"
+                    >
+                      Run Backtest to Generate Logs
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {logs.map((entry) => (
+                      <div key={entry.id} className="flex flex-wrap gap-2.5">
+                        <span className="text-[var(--ql-muted)]">
+                          {entry.timestamp.slice(11, 19)}
+                        </span>
+                        <span
+                          className={
+                            entry.level === 'WARN'
+                              ? 'font-semibold text-[#D97706]'
+                              : entry.level === 'SIGNAL'
+                                ? 'font-semibold text-[#06B6D4]'
+                                : 'text-[#2563EB]'
+                          }
+                        >
+                          [{entry.level}]
+                        </span>
+                        <span className="text-[var(--ql-text)]">{entry.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+
+              {bottomTab === 'orderbook' && (
+                <PanelErrorBoundary panelName="Order Book">
+                  {orderBook ? (
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div>
+                        <div className="mb-1 flex justify-between text-[11px] text-[#06B6D4]">
+                          <span>BID SIZE</span>
+                          <span>BID PRICE</span>
+                        </div>
+                        <div className="space-y-1">
+                          {orderBook.bids.map((lvl) => (
+                            <div
+                              key={`bid-${lvl.price}`}
+                              className="flex justify-between rounded bg-[#06B6D4]/10 px-2 py-0.5"
+                            >
+                              <span>{lvl.size.toFixed(2)}</span>
+                              <span className="font-semibold text-[#06B6D4]">
+                                {lvl.price.toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="mb-1 flex justify-between text-[11px] text-[#D97706]">
+                          <span>ASK PRICE</span>
+                          <span>ASK SIZE</span>
+                        </div>
+                        <div className="space-y-1">
+                          {orderBook.asks.map((lvl) => (
+                            <div
+                              key={`ask-${lvl.price}`}
+                              className="flex justify-between rounded bg-[#D97706]/10 px-2 py-0.5"
+                            >
+                              <span className="font-semibold text-[#D97706]">
+                                {lvl.price.toFixed(2)}
+                              </span>
+                              <span>{lvl.size.toFixed(2)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-start gap-2 rounded-lg border border-dashed border-[var(--ql-border)] bg-[var(--ql-bg)] p-4">
+                      <p className="font-sans text-xs text-[var(--ql-muted)]">
+                        Order book snapshot unavailable for {activeSymbol}. Verify backend telemetry or switch symbols.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleRefreshTelemetry(true)}
+                        className="rounded border border-[var(--ql-border)] bg-[var(--ql-surface)] px-2.5 py-1 font-sans text-[11px] font-medium text-[var(--ql-accent-text)]"
+                      >
+                        Retry Backend Connection
+                      </button>
+                    </div>
+                  )}
+                </PanelErrorBoundary>
+              )}
+
+              {bottomTab === 'positions' &&
+                (environment === 'paper' ? (
+                  <PaperPositionsTable
+                    account={paperAccount}
+                    ticks={ticks}
+                    onClosePosition={handlePaperClosePosition}
+                  />
+                ) : positions.length === 0 ? (
+                  <div className="flex flex-col items-start gap-2 rounded-lg border border-dashed border-[var(--ql-border)] bg-[var(--ql-bg)] p-4">
+                    <p className="font-sans text-xs text-[var(--ql-muted)]">
+                      No open positions in {environment.toUpperCase()} environment.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleEnvironmentSwitch('paper')}
+                      className="rounded border border-[var(--ql-border)] bg-[var(--ql-surface)] px-2.5 py-1 font-sans text-[11px] font-medium text-[var(--ql-accent-text)]"
+                    >
+                      Open Paper Quick-Trade Console
+                    </button>
+                  </div>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--ql-border)] text-[11px] text-[var(--ql-muted)]">
+                      <tr>
+                        <th className="py-1.5">Symbol</th>
+                        <th className="py-1.5">Side</th>
+                        <th className="py-1.5 text-right">Qty</th>
+                        <th className="py-1.5 text-right">Avg Entry</th>
+                        <th className="py-1.5 text-right">Mark</th>
+                        <th className="py-1.5 text-right">Unrealized P&amp;L</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--ql-border)]">
+                      {positions.map((pos) => (
+                        <tr key={pos.symbol}>
+                          <td className="py-1.5 font-semibold">{pos.symbol}</td>
+                          <td className="py-1.5 text-[#06B6D4]">{pos.side}</td>
+                          <td className="py-1.5 text-right">{pos.quantity}</td>
+                          <td className="py-1.5 text-right">{pos.avg_entry.toFixed(2)}</td>
+                          <td className="py-1.5 text-right">{pos.mark_price.toFixed(2)}</td>
+                          <td
+                            className={`py-1.5 text-right font-semibold ${
+                              pos.unrealized_pnl >= 0 ? 'text-[#06B6D4]' : 'text-[#D97706]'
+                            }`}
+                          >
+                            {pos.unrealized_pnl >= 0 ? '+' : ''}
+                            {pos.unrealized_pnl.toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ))}
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <TelemetryStatusBar
+        wsStatus={wsStatus}
+        wsLatencyMs={wsLatencyMs}
+        providerStatus={providerStatus}
+        telemetry={telemetry}
+        refreshingIp={refreshingIp}
+        onRefreshIp={() => handleRefreshTelemetry(true)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectSymbol={setActiveSymbol}
+        onSwitchEnvironment={handleEnvironmentSwitch}
+        onRunBacktest={handleRunBacktest}
+        onOpenAiStrategist={() => setSplitMode('ai')}
+        onToggleKillSwitch={handleKillSwitch}
+        killSwitchEngaged={killSwitchEngaged}
+      />
+    </div>
+  )
+}

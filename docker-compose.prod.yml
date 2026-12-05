@@ -1,0 +1,129 @@
+# Zero-Cost Production Compose Stack ($0 Oracle Cloud Always Free VM + Free Let's Encrypt HTTPS)
+# Supports pulling pre-built multi-arch GHCR images or building locally via `--build`.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  backend:
+    image: ghcr.io/${GITHUB_OWNER:-ombhalodiya21}/quantloom-backend:${IMAGE_TAG:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: quantloom-backend-prod
+    networks:
+      - quantloom_internal
+    expose:
+      - "8000"
+    volumes:
+      - quantloom_paper_data:/app/data
+      - quantloom_broker_config:/app/config
+      - quantloom_audit_logs:/app/logs
+    environment:
+      ENVIRONMENT: production
+      ENGINE_NAME: ${ENGINE_NAME:-quantloom-core}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["https://localhost","http://localhost:3000"]}
+      PAPER_DATABASE_URL: ${PAPER_DATABASE_URL:-sqlite+aiosqlite:////app/data/quantloom_paper.db}
+      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-}
+      QUANTLOOM_API_TOKEN: ${QUANTLOOM_API_TOKEN:-}
+      EXPECTED_STATIC_IPV4: ${EXPECTED_STATIC_IPV4:-}
+      BROKER_API_RATE_LIMIT_PER_MIN: ${BROKER_API_RATE_LIMIT_PER_MIN:-60}
+      KILL_SWITCH_RATE_LIMIT_PER_MIN: ${KILL_SWITCH_RATE_LIMIT_PER_MIN:-30}
+      ALPACA_API_KEY: ${ALPACA_API_KEY:-}
+      ALPACA_API_SECRET: ${ALPACA_API_SECRET:-}
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      KOTAK_NEO_CONSUMER_KEY: ${KOTAK_NEO_CONSUMER_KEY:-}
+      KOTAK_NEO_ACCESS_TOKEN: ${KOTAK_NEO_ACCESS_TOKEN:-}
+      BINANCE_API_KEY: ${BINANCE_API_KEY:-}
+      BINANCE_API_SECRET: ${BINANCE_API_SECRET:-}
+      BINANCE_TESTNET_API_KEY: ${BINANCE_TESTNET_API_KEY:-}
+      BINANCE_TESTNET_API_SECRET: ${BINANCE_TESTNET_API_SECRET:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.0-flash}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  frontend:
+    image: ghcr.io/${GITHUB_OWNER:-ombhalodiya21}/quantloom-frontend:${IMAGE_TAG:-latest}
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://localhost}
+    container_name: quantloom-frontend-prod
+    networks:
+      - quantloom_internal
+    expose:
+      - "3000"
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://localhost}
+    depends_on:
+      backend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: quantloom-caddy
+    networks:
+      - quantloom_internal
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      QUANTLOOM_DOMAIN: ${QUANTLOOM_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging: *default-logging
+    restart: unless-stopped
+
+networks:
+  quantloom_internal:
+    driver: bridge
+
+volumes:
+  quantloom_paper_data:
+  quantloom_broker_config:
+  quantloom_audit_logs:
+  caddy_data:
+  caddy_config:
